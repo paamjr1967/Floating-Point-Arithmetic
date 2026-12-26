@@ -26,8 +26,11 @@ template <class T> void run(const char *name) {
   u /= y;
   u %= y;
   assert(u == 1);
-  assert((x & y) == 2 && (x | y) == 7 && (x ^ y) == 5 && ~x == -8 &&
-         (x << 1) == 14 && (x >> 1) == 3);
+  assert((x & y).bits() == (x.bits() & y.bits()) &&
+         (x | y).bits() == (x.bits() | y.bits()));
+  assert((x ^ y).bits() == (x.bits() ^ y.bits()) && (~x).bits() == ~x.bits());
+  assert((x << 1).bits() == (x.bits() << 1) &&
+         (x >> 1).bits() == (x.bits() >> 1));
   assert(I::gcd(6, 8) == 2 && I::lcm(6, 8) == 24 && I::div(x, y).quot == 3 &&
          I::ldiv(x, y).rem == 1 && I::lldiv(x, y).quot == 3 &&
          I::imaxdiv(x, y).rem == 1);

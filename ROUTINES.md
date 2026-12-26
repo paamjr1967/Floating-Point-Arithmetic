@@ -44,7 +44,7 @@ math functions may force binary64 when called directly on a library value.
 | Compound operations | +=, -=, *=, /=, //=, %=, **=, @= | +=, -=, *=, /=, %= | Python rebinds. C++ mutates. |
 | Matrix product | Matrix(T, rows) @ Matrix(T, rows) | fpa::matmul<T>(a,b) | Matching inner dimensions. Every product and addition rounds separately. |
 | Comparisons | ==, !=, <, >, <=, >= | Same and <=> | NaN is unordered. |
-| Bit operators | &, &#124;, ^, ~, <<, >> | Same | Exact integer results in Python. Signed 64-bit operands and shifts 0–63 in C++. Only integral values are accepted. |
+| Bit operators | &, &#124;, ^, ~, <<, >> | Same | Operate on the W-bit word and return T. See below. |
 | Magnitude and sign | abs (built-in), fabs, copysign(x,y) | abs, fabs, copysign | T. The sign includes negative zero. |
 | Remainders | fmod, remainder | fmod, remainder, remquo(x,y,&q) | Truncated quotient for fmod, nearest-even for remainder. remquo also writes signed low quotient bits. |
 | Rounding | ceil, floor, trunc, built-in round(x[,n]) | ceil, floor, trunc, round, lround, llround, nearbyint, rint, lrint, llrint | Python round uses ties to even. C++ round uses ties away. nearbyint and rint follow the active hardware rounding direction. Integer conversions require a fitting result. |
@@ -52,6 +52,55 @@ math functions may force binary64 when called directly on a library value.
 | Neighbours and interpolation | See fraction() for exact comparisons | nextafter, nexttoward, midpoint, lerp(a,b,t) | Both directional operands use T. Interpolate with 0 ≤ t ≤ 1. |
 | Fused and extrema | min, max (built-in) | fma(x,y,z), fmin, fmax, fdim | fma rounds once. fdim returns the positive difference or zero. |
 | Predicates | isfinite, isinf, isnan, isclose | isfinite, isinf, isnan, fpclassify, isnormal, signbit | Python isclose tests the larger of the absolute and relative tolerances. |
+
+## Interchange words
+
+Version 2 changes &, |, ^, ~, << and >> to operate on the encoding.
+Use same-format operands or an integral mask. For the previous numeric
+semantics convert integral operands explicitly with operator.index(x) in
+Python or x.integer() in C++ before combining them. For a wide C++ mask
+use T::from_hex with exactly W/4 hex digits. The top bit is the sign.
+Shifts insert zeros and discard outgoing bits. A negative shift is invalid.
+A shift by W or more returns the all-zero word.
+
+|Member|Contract|
+|---|---|
+|bits(), from_bits(word)|Read or construct a W-bit unsigned integer in Python or std::bitset<W> in C++.|
+|hex(), from_hex(text)|Fixed-width hexadecimal, most significant digit first, without 0x.|
+|to_bytes(), from_bytes(data)|Python big-endian serialization in W/8 bytes by default.|
+|rotl(n), rotr(n)|Circular shift modulo W.|
+|byteswap(), popcount()|Reverse the byte order or return the count of one bits.|
+
+The decimal layout uses binary integer decimal (BID). The exponent biases
+are 101, 398 and 6176. The two steering bits select the coefficient layout.
+A raw word retains signed zeros, signaling or quiet NaN fields and even
+noncanonical encodings. Numerical arithmetic can replace the original word.
+Use word equality to test a payload. Floating-point equality treats +0 and
+−0 as equal and NaNs as unordered. Densely packed decimal is unsupported.
+
+```python
+from fpa import binary16
+x = binary16("1.25")
+assert x.hex() == "3d00" and (x ^ 0x8000).hex() == "bd00"
+```
+
+```cpp
+using T = fpa::binary16;
+auto x = T("1.25");
+auto flipped = x ^ 0x8000;
+assert(flipped.hex() == "bd00");
+```
+
+```sh
+g++ -O2 -std=c++23 words.cpp -lmpfr -lgmp -lmpdec -o words.exe
+gcc -std=gnu23 vectors.c -o vectors.exe
+python test_words.py ./words.exe ./vectors.exe
+```
+
+The optional last argument checks 15 GCC BID fixtures. The word test uses
+integer masks as its reference for 72,802 word pairs, including every
+binary16 pattern as the first operand. See [SQL access](DATABASES.md)
+for database storage and operations.
 
 ## Real functions
 
@@ -190,22 +239,35 @@ All four time columns give median microseconds per call.
 
 |Format|Language|Growth|Peak|Add|Multiply|Square root|Sine|
 |---|---|---:|---:|---:|---:|---:|---:|
-|binary16|Python|18.67|40.53|7.309|6.911|8.539|10.904|
-|binary16|C++|5.43|11.04|0.343|0.337|0.342|1.318|
-|binary32|Python|17.74|39.78|7.112|5.400|6.300|11.892|
-|binary32|C++|5.43|11.02|0.399|0.337|0.429|1.535|
-|binary64|Python|18.18|40.25|5.317|4.638|7.547|9.533|
-|binary64|C++|5.43|11.04|0.686|0.708|0.653|2.534|
-|binary128|Python|18.80|40.62|4.080|3.609|10.246|16.661|
-|binary128|C++|5.43|11.05|0.496|0.666|0.894|3.617|
-|binary256|Python|19.88|41.93|8.453|6.152|11.069|12.026|
-|binary256|C++|6.95|12.58|0.369|0.477|1.078|6.045|
-|decimal32|Python|19.87|41.90|12.235|9.260|14.957|46.701|
-|decimal32|C++|10.91|16.73|0.274|0.465|0.966|15.178|
-|decimal64|Python|20.00|42.34|12.432|14.022|16.885|40.125|
-|decimal64|C++|10.91|16.73|0.271|0.277|0.906|13.645|
-|decimal128|Python|19.63|41.98|7.469|7.413|11.045|33.922|
-|decimal128|C++|10.91|16.74|0.279|0.301|2.897|11.983|
+|binary16|Python|18.14|40.54|1.718|1.741|1.867|2.468|
+|binary16|C++|6.96|12.56|0.198|0.193|0.240|0.659|
+|binary32|Python|17.84|40.22|1.761|1.733|1.893|2.610|
+|binary32|C++|6.96|12.56|0.198|0.192|0.259|0.745|
+|binary64|Python|19.39|41.50|1.714|1.710|1.936|2.648|
+|binary64|C++|6.96|12.54|0.191|0.192|0.251|0.767|
+|binary128|Python|18.35|40.57|1.735|1.746|1.844|2.824|
+|binary128|C++|6.96|12.57|0.238|0.195|0.201|0.973|
+|binary256|Python|19.73|42.13|1.779|1.791|2.013|3.860|
+|binary256|C++|8.48|14.11|0.206|0.226|0.286|1.619|
+|decimal32|Python|20.34|42.65|3.311|3.315|3.631|12.806|
+|decimal32|C++|12.44|18.25|0.127|0.139|0.423|5.713|
+|decimal64|Python|19.90|42.59|3.236|3.316|3.878|12.949|
+|decimal64|C++|12.44|18.27|0.160|0.138|0.486|5.279|
+|decimal128|Python|21.46|44.05|3.219|3.193|4.382|12.366|
+|decimal128|C++|12.44|18.24|0.129|0.137|1.243|4.964|
+|binary16|SQLite|1.32|25.71|12.079|11.514|8.971|9.573|
+|binary32|SQLite|1.65|26.10|12.581|12.083|8.315|9.612|
+|binary64|SQLite|2.11|26.47|12.070|12.267|8.815|9.655|
+|binary128|SQLite|2.96|27.21|12.220|12.134|8.877|10.019|
+|binary256|SQLite|4.81|29.23|12.434|12.242|9.922|11.554|
+|decimal32|SQLite|1.68|25.82|12.620|12.642|9.727|19.345|
+|decimal64|SQLite|2.01|26.38|12.654|13.261|10.652|20.109|
+|decimal128|SQLite|3.09|27.07|12.957|13.521|12.651|21.952|
+
+SQLite rows use bench_sql.py. Growth covers insertion of 100,000 tagged
+values into an in-memory table. Timing includes query execution, Python
+callbacks and retrieval. The median excludes one warm-up batch. Server
+database costs were not measured.
 
 ### Decimal places in constants
 

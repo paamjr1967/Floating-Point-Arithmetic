@@ -9,7 +9,7 @@ from decimal import Decimal, localcontext
 from fractions import Fraction
 import gmpy2 as g
 
-__version__ = "1.1.0"
+__version__ = "2.0.0"
 
 
 def _ratio(x):
@@ -23,7 +23,7 @@ class Number:
     Conversion between two library formats must be explicit. Read the exact
     stored value with fraction() or to_decimal(). Nonfinite ratios are invalid.
     """
-    __slots__ = ("_v",)
+    __slots__ = ("_v", "_raw")
 
     @classmethod
     def context(cls):
@@ -33,9 +33,10 @@ class Number:
                                             clamp=1, rounding=decimal.ROUND_HALF_EVEN, traps=[]))
 
     def __init__(self, value=0):
+        self._raw = None
         if isinstance(value, Number):
             if type(self) is type(value):
-                self._v = value._v
+                self._v, self._raw = value._v, value._raw
                 return
             value = value.fraction() if value.isfinite() and value else str(value)
         with self.context() as ctx:
@@ -133,7 +134,132 @@ class Number:
     def __mod__(self, x): return divmod(self, x)[1]
     def __rfloordiv__(self, x): return divmod(x, self)[0]
     def __rmod__(self, x): return divmod(x, self)[1]
-    def __invert__(self): return ~operator.index(self)
+    def bits(self):
+        """Unsigned interchange word, including the original payload after from_bits."""
+        if self._raw is not None:
+            return self._raw
+        w, p = self.width, self.p
+        sign = int(self._v.is_signed()) << (w-1)
+        if self.radix == 2:
+            f = p-1
+            if not self.isfinite():
+                return sign | (((1 << (w-p))-1) << f) | (int(self.isnan()) << (f-1))
+            if not self:
+                return sign
+            a, b = self.as_integer_ratio()
+            e = abs(a).bit_length()-b.bit_length()
+            scale = max(e, self.emin)-f
+            m = (abs(a) << -scale)//b if scale <= 0 else abs(a)//(b << scale)
+            exp = max(0, e-self.emin+1)
+            return sign | (exp << f) | (m & ((1 << f)-1))
+        if not self.isfinite():
+            if self.isinf():
+                return sign | (30 << (w-6))
+            payload = int("".join(map(str, self._v.as_tuple().digits)) or "0")
+            return sign | (31 << (w-6)) | (int(self._v.is_snan()) << (w-7)) | payload
+        _, digits, quantum = self._v.as_tuple()
+        c = int("".join(map(str, digits)))
+        q = quantum - self.emin + p-1
+        k = {32: 23, 64: 53, 128: 113}[w]
+        if c < 1 << k:
+            return sign | (q << k) | c
+        return sign | (3 << (w-3)) | (q << (k-2)) | (c & ((1 << (k-2))-1))
+
+    @classmethod
+    def from_bits(cls, word):
+        """Decode one word. Noncanonical BID coefficients have numeric value zero."""
+        word = operator.index(word)
+        w, p = cls.width, cls.p
+        if not 0 <= word < 1 << w:
+            raise ValueError("word outside format width")
+        sign = "-" if word >> (w-1) else ""
+        if cls.radix == 2:
+            f = p-1
+            exp = (word >> f) & ((1 << (w-p))-1)
+            m = word & ((1 << f)-1)
+            if exp == (1 << (w-p))-1:
+                result = cls(sign+("nan" if m else "inf"))
+            elif not (exp or m):
+                result = cls(sign+"0")
+            else:
+                if exp:
+                    m |= 1 << f
+                power = cls.emin + max(0, exp-1) - f
+                with cls.context():
+                    v = g.mul_2exp(g.mpfr(m), power)
+                    result = cls(-v if sign else v)
+        else:
+            tag = (word >> (w-6)) & 31
+            if tag == 30:
+                result = cls(sign+"Infinity")
+            elif tag == 31:
+                payload = word & ((1 << (w-1-{32:8, 64:10, 128:14}[w]-3))-1)
+                if payload >= 10**(p-1):
+                    payload = 0
+                kind = "sNaN" if word & (1 << (w-7)) else "NaN"
+                result = cls(sign+kind+(str(payload) if payload else ""))
+            else:
+                k = {32:23, 64:53, 128:113}[w]
+                shift = k-2 if tag >= 24 else k
+                q = (word >> shift) & ((1 << (w-k-1))-1)
+                c = (word & ((1 << shift)-1)) | ((1 << k) if tag >= 24 else 0)
+                if c >= 10**p:
+                    c = 0
+                result = cls(f"{sign}{c}e{q+cls.emin-p+1}")
+        result._raw = word
+        return result
+
+    def hex(self):
+        return format(self.bits(), f"0{self.width//4}x")
+
+    @classmethod
+    def from_hex(cls, text):
+        if len(text) != cls.width//4 or any(ch not in "0123456789abcdefABCDEF" for ch in text):
+            raise ValueError("exact-width hexadecimal string required")
+        return cls.from_bits(int(text, 16))
+
+    def to_bytes(self, byteorder="big"):
+        return self.bits().to_bytes(self.width//8, byteorder)
+
+    @classmethod
+    def from_bytes(cls, data, byteorder="big"):
+        if len(data) != cls.width//8:
+            raise ValueError("wrong byte count")
+        return cls.from_bits(int.from_bytes(data, byteorder))
+
+    def _mask(self, y):
+        if isinstance(y, Number):
+            if type(y) is not type(self):
+                raise TypeError("different formats")
+            return y.bits()
+        return operator.index(y) & ((1 << self.width)-1)
+
+    def __and__(self, y): return self.from_bits(self.bits() & self._mask(y))
+    def __or__(self, y): return self.from_bits(self.bits() | self._mask(y))
+    def __xor__(self, y): return self.from_bits(self.bits() ^ self._mask(y))
+    def __invert__(self): return self.from_bits(self.bits() ^ ((1 << self.width)-1))
+    __rand__, __ror__, __rxor__ = __and__, __or__, __xor__
+
+    def _shift(self, n, left):
+        n = operator.index(n)
+        if n < 0:
+            raise ValueError("negative shift")
+        word = self.bits()
+        if n >= self.width:
+            return self.from_bits(0)
+        return self.from_bits((word << n) & ((1 << self.width)-1) if left else word >> n)
+
+    def __lshift__(self, n): return self._shift(n, True)
+    def __rshift__(self, n): return self._shift(n, False)
+    def rotl(self, n):
+        n = operator.index(n) % self.width
+        return (self << n) | (self >> (self.width-n))
+
+    def rotr(self, n): return self.rotl(-operator.index(n))
+    def byteswap(self): return self.from_bytes(self.to_bytes(), "little")
+    def popcount(self): return self.bits().bit_count()
+
+
 
     def _cmp(self, x, op):
         if isinstance(x, Number):
@@ -154,10 +280,6 @@ def _operators():
     for name in ("lt", "le", "gt", "ge", "eq", "ne"):
         setattr(Number, f"__{name}__", lambda a, b, f=getattr(operator, name): a._cmp(b, f))
     Number.__hash__ = None
-    for name in ("and", "or", "xor", "lshift", "rshift"):
-        op = getattr(operator, "__" + name + "__")
-        setattr(Number, f"__{name}__", lambda a, b, f=op: f(operator.index(a), operator.index(b)))
-        setattr(Number, f"__r{name}__", lambda a, b, f=op: f(operator.index(b), operator.index(a)))
 
 
 _operators()

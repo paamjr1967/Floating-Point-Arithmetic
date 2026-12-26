@@ -16,7 +16,8 @@ template <class T> void test(const char *name) {
   assert((T(0) / 0).isnan() && (T(1) / 0).isinf());
   assert(sqrt(T(4)) == 2 && sin(T(0)) == 0);
   assert(floor_div(T(-7), 2) == -4 && T(-7) % 2 == 1);
-  assert((T(7) & 3) == 3 && (T(3) << 2) == 12);
+  assert((T(7).integer() & 3) == 3 && (T(3).integer() << 2) == 12);
+  assert((~~a).bits() == a.bits() && T::from_hex(a.hex()) == a);
   assert(matmul<T>({{1, 2}}, {{3}, {4}})[0][0] == 11);
   assert(T(a.str()) == a);
   T x("2.5"), y = 2, z = 3;

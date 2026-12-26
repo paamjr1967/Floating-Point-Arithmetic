@@ -1,4 +1,5 @@
 #pragma once
+#include <bitset>
 #include <cfenv>
 #include <climits>
 #include <cstdint>
@@ -84,6 +85,7 @@ template <int W, int P, int Min, int Max, int Base> class number {
     }
   }
   storage x = init();
+  std::shared_ptr<const std::bitset<W>> raw;
   static mpd_context_t context() {
     mpd_context_t c{};
     mpd_ieee_context(&c, W);
@@ -160,7 +162,7 @@ public:
   }
   number() : number("0") {}
   template <std::integral I> number(I i) : number(std::to_string(i)) {}
-  number(const number &y) {
+  number(const number &y) : raw(y.raw) {
     if constexpr (bin)
       apply([&](auto r) { return mpfr_set(r, y.x.v, rnd); });
     else {
@@ -172,6 +174,7 @@ public:
   number &operator=(const number &y) {
     if (this != &y) {
       number tmp(y);
+      raw = tmp.raw;
       if constexpr (bin)
         mpfr_swap(x.v, tmp.x.v);
       else
@@ -287,6 +290,7 @@ public:
       return b;
     if constexpr (bin) {
       number z(a);
+      z.raw.reset();
       detail::range scope(Min - P + 2, Max + 1);
       if (abs(a) <= pow(number(2), Min) && abs(a) < 1 &&
           (abs(a) < pow(number(2), Min) || (a > 0) == (a > b))) {
@@ -646,26 +650,216 @@ public:
       return n;
     }
   }
-  friend auto operator&(const number &a, const number &b) {
-    return a.integer() & b.integer();
+  using word_type = std::bitset<W>;
+
+private:
+  struct big {
+    mpz_t z;
+    big() { mpz_init(z); }
+    ~big() { mpz_clear(z); }
+    big(const big &) = delete;
+    big &operator=(const big &) = delete;
+  };
+  static word_type coefficient(const std::string &text) {
+    big n;
+    if (mpz_set_str(n.z, text.c_str(), 10))
+      throw std::invalid_argument("coefficient");
+    word_type a;
+    for (int i = 0; i < W; ++i)
+      a[i] = mpz_tstbit(n.z, i);
+    return a;
   }
-  friend auto operator|(const number &a, const number &b) {
-    return a.integer() | b.integer();
+  static std::string decimal_text(word_type a) {
+    big n;
+    for (int i = 0; i < W; ++i)
+      if (a[i])
+        mpz_setbit(n.z, i);
+    char buf[W + 2];
+    mpz_get_str(buf, 10, n.z);
+    return buf;
   }
-  friend auto operator^(const number &a, const number &b) {
-    return a.integer() ^ b.integer();
+  static word_type low(int n) { return (~word_type{}) >> (W - n); }
+  static constexpr int k = W == 32 ? 23 : W == 64 ? 53 : 113;
+
+public:
+  /** IEEE interchange word. Decimal formats use binary integer decimal (BID).
+   */
+  word_type bits() const {
+    if (raw)
+      return *raw;
+    word_type out;
+    out[W - 1] = signbit(*this);
+    if constexpr (bin) {
+      constexpr int f = P - 1;
+      if (!isfinite()) {
+        out |= low(W - P) << f;
+        if (isnan())
+          out[f - 1] = true;
+        return out;
+      }
+      if (mpfr_zero_p(x.v))
+        return out;
+      big m;
+      auto e = mpfr_get_z_2exp(m.z, x.v);
+      mpz_abs(m.z, m.z);
+      int exponent = int(e) + f - Min + 1;
+      if (exponent < 1)
+        mpz_fdiv_q_2exp(m.z, m.z, 1 - exponent);
+      for (int i = 0; i < f; ++i)
+        out[i] = mpz_tstbit(m.z, i);
+      return out | (word_type(std::max(0, exponent)) << f);
+    } else {
+      if (isinf())
+        return out | (word_type(30) << (W - 6));
+      std::string s = str(), digits;
+      for (char c : s) {
+        if (c == 'e' || c == 'E')
+          break;
+        if (c >= '0' && c <= '9')
+          digits += c;
+      }
+      auto c = coefficient(digits.empty() ? "0" : digits);
+      if (isnan()) {
+        out[W - 7] = mpd_issnan(x.get());
+        return out | (word_type(31) << (W - 6)) | c;
+      }
+      word_type q(x->exp - Min + P - 1);
+      if (!c[k])
+        return out | (q << k) | c;
+      return out | (word_type(3) << (W - 3)) | (q << (k - 2)) |
+             (c & low(k - 2));
+    }
   }
-  auto operator~() const { return ~integer(); }
-  auto operator<<(int n) const {
-    if (n < 0 || n >= 64)
-      throw std::out_of_range("shift");
-    return integer() << n;
+  /** Preserve even signalling NaNs and noncanonical BID words until arithmetic.
+   */
+  static number from_bits(const word_type &w) {
+    const std::string sign = w[W - 1] ? "-" : "";
+    number z;
+    if constexpr (bin) {
+      constexpr int f = P - 1;
+      auto m = w & low(f);
+      int exp = int(((w >> f) & low(W - P)).to_ulong());
+      if (exp == (1 << (W - P)) - 1)
+        z = number(sign + (m.any() ? "nan" : "inf"));
+      else {
+        if (exp)
+          m[f] = true;
+        const auto literal = sign + m.to_string() + "@" +
+                             std::to_string(Min + std::max(0, exp - 1) - f);
+        detail::range scope(Min - P + 2, Max + 1);
+        if (mpfr_set_str(z.x.v, literal.c_str(), 2, rnd))
+          throw std::invalid_argument("binary field");
+      }
+    } else {
+      int tag = int(((w >> (W - 6)) & low(5)).to_ulong());
+      if (tag == 30)
+        z = number(sign + "Infinity");
+      else if (tag == 31) {
+        auto payload = decimal_text(w & low(k - 3));
+        if (payload.size() >= P || payload == "0")
+          payload = "";
+        z = number(sign + (w[W - 7] ? "sNaN" : "NaN") + payload);
+      } else {
+        int shift = tag >= 24 ? k - 2 : k;
+        auto c = w & low(shift);
+        if (tag >= 24)
+          c[k] = true;
+        auto digits = decimal_text(c);
+        if (digits.size() > P)
+          digits = "0";
+        int q = int(((w >> shift) & low(W - k - 1)).to_ulong()) + Min - P + 1;
+        z = number(sign + digits + "E" + std::to_string(q));
+      }
+    }
+    z.raw = std::make_shared<const word_type>(w);
+    return z;
   }
-  auto operator>>(int n) const {
-    if (n < 0 || n >= 64)
-      throw std::out_of_range("shift");
-    return integer() >> n;
+  std::string hex() const {
+    auto a = bits();
+    std::string s(W / 4, '0');
+    for (int i = W / 4 - 1; i >= 0; --i) {
+      s[i] = "0123456789abcdef"[(a & word_type(15)).to_ulong()];
+      a >>= 4;
+    }
+    return s;
   }
+  static number from_hex(const std::string &s) {
+    if (s.size() != W / 4)
+      throw std::invalid_argument("wrong word width");
+    word_type w;
+    for (char c : s) {
+      int v = (c >= '0' && c <= '9')   ? c - '0'
+              : (c >= 'a' && c <= 'f') ? c - 'a' + 10
+              : (c >= 'A' && c <= 'F') ? c - 'A' + 10
+                                       : -1;
+      if (v < 0)
+        throw std::invalid_argument("hex digit");
+      w = (w << 4) | word_type(v);
+    }
+    return from_bits(w);
+  }
+  template <std::integral I> static word_type mask(I value) {
+    word_type w(static_cast<unsigned long long>(value));
+    if constexpr (std::is_signed_v<I> && W > 64)
+      if (value < 0)
+        w |= ~low(64);
+    return w;
+  }
+  friend number operator&(const number &a, const number &b) {
+    return from_bits(a.bits() & b.bits());
+  }
+  template <std::integral I> friend number operator&(const number &a, I b) {
+    return from_bits(a.bits() & mask(b));
+  }
+  template <std::integral I> friend number operator&(I a, const number &b) {
+    return b & a;
+  }
+  friend number operator|(const number &a, const number &b) {
+    return from_bits(a.bits() | b.bits());
+  }
+  template <std::integral I> friend number operator|(const number &a, I b) {
+    return from_bits(a.bits() | mask(b));
+  }
+  template <std::integral I> friend number operator|(I a, const number &b) {
+    return b | a;
+  }
+  friend number operator^(const number &a, const number &b) {
+    return from_bits(a.bits() ^ b.bits());
+  }
+  template <std::integral I> friend number operator^(const number &a, I b) {
+    return from_bits(a.bits() ^ mask(b));
+  }
+  template <std::integral I> friend number operator^(I a, const number &b) {
+    return b ^ a;
+  }
+  number operator~() const { return from_bits(~bits()); }
+  number operator<<(long long n) const {
+    if (n < 0)
+      throw std::out_of_range("negative shift");
+    return from_bits(n >= W ? word_type{} : bits() << n);
+  }
+  number operator>>(long long n) const {
+    if (n < 0)
+      throw std::out_of_range("negative shift");
+    return from_bits(n >= W ? word_type{} : bits() >> n);
+  }
+  number rotl(int n) const {
+    int j = (n % W + W) % W;
+    auto a = bits();
+    return from_bits((a << j) | (a >> (W - j)));
+  }
+  number rotr(int n) const { return rotl(-(n % W)); }
+  number byteswap() const {
+    auto a = bits();
+    word_type b;
+    for (int i = 0; i < W / 8; i++) {
+      b = (b << 8) | (a & low(8));
+      a >>= 8;
+    }
+    return from_bits(b);
+  }
+  std::size_t popcount() const { return bits().count(); }
+
   template <class F> number unary(F f) const {
     if constexpr (bin) {
       number z;

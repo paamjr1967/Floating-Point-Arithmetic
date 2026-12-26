@@ -37,7 +37,8 @@ def interface(T):
     z %= y
     z **= y
     assert type(z) is T and z == 1
-    assert (x&y, x|y, x^y, ~x, x<<y, x>>y) == (2, 7, 5, -8, 28, 1)
+    assert [(x&y).bits(), (x|y).bits(), (x^y).bits()] == [x.bits()&y.bits(), x.bits()|y.bits(), x.bits()^y.bits()]
+    assert (~~x).bits() == x.bits() and (x>>1).bits() == x.bits()>>1
     assert abs(-x) == f.fabs(-x) == x and min(x, y) == y and max(x, y) == x
     assert f.pow(y, x) == 128 and f.pow(y, x, T(5)) == 3
     assert round(T("1.25"), 1) == T("1.2") and f.copysign(y, -x) == -2
@@ -92,7 +93,7 @@ def check(T):
     assert (T(0)/0).isnan() and (T(1)/0).isinf()
     assert f.sqrt(T(4)) == 2 and T(4)**0.5 == 2
     assert divmod(T(-7), 2) == (-4, 1)
-    assert T(7)&3 == 3 and T(3)<<2 == 12 and pow(T(2), 5, 7) == 4
+    assert operator.index(T(7))&3 == 3 and operator.index(T(3))<<2 == 12 and pow(T(2), 5, 7) == 4
     assert round(T("2.5")) == 2 and math.ceil(T("2.5")) == 3
     v = [T(k) for k in range(4)]
     assert f.regression(v, v) == (1, 0) and f.describe(v)["mean"] == T("1.5")

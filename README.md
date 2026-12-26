@@ -1,12 +1,12 @@
 # Floating-Point-Arithmetic
 
-Version 1.1.0 • MIT
+Version 2.0.0 • MIT
 
 See [the routine reference](ROUTINES.md) for signatures, domain restrictions, accuracy and timing commands.
 
 This small Python and C++23 library compares arithmetic in eight bounded formats.
 Each name denotes a distinct numeric type. The widths describe the target
-arithmetic, not the memory footprint or a wire encoding.
+arithmetic and interchange word. Object storage includes additional memory.
 
 | Type | Radix | Significant digits | Normal exponents | Smallest subnormal |
 |---|---:|---:|---:|---:|
@@ -18,6 +18,13 @@ arithmetic, not the memory footprint or a wire encoding.
 | decimal32 | 10 | 7 | −95 to 96 | 10^-101 |
 | decimal64 | 10 | 16 | −383 to 384 | 10^-398 |
 | decimal128 | 10 | 34 | −6143 to 6144 | 10^-6176 |
+
+## New in 2.0
+
+See [SQL installation and examples](DATABASES.md) for SQLite, PostgreSQL,
+MySQL, SQL Server and Oracle. See [word operations](ROUTINES.md#interchange-words)
+for the breaking change to bit operators. For example, binary16('1.25') XOR
+0x8000 yields binary16('−1.25') with word bd00.
 
 ## Quick start in Python
 
@@ -51,8 +58,7 @@ print(f.regression([T(1), T(2)], [T(3), T(5)]))  # slope, intercept
 Use +, -, *, /, //, %, ** and their augmented forms. Scalar augmented
 assignment rebinds the variable. Matrix multiplication rounds every product
 and addition. Use abs, round, min, max, sum, divmod and pow directly.
-Three-argument pow and bit operators require integral operands and return
-integers. They act on values, never on the raw representation.
+Three-argument pow requires integral operands. Bit operators act on IEEE words.
 Use f.sqrt, f.frexp, f.remainder, f.hypot and other fpa functions in place
 of math calls that would convert to float. f.constant(T, name) accepts pi,
 e, tau, ln2, ln10, sqrt2, sqrt3, phi, egamma, inf and nan.
@@ -106,8 +112,8 @@ are constexpr. Use the default C numeric locale for text conversion.
 Binary operations use MPFR with subnormal handling and nearest-even rounding.
 Python uses gmpy2. Decimal operations use Python decimal or libmpdec.
 Core operations support signed zero, infinities and quiet NaNs. The library
-does not implement interchange encoding, NaN payload preservation, a public
-exception flag API or every IEEE rounding direction. It is not a conformance suite.
+preserves raw NaN payloads during word manipulation. Arithmetic can change
+them. The public API omits flags and some IEEE rounding directions. It is not a conformance suite.
 Use a thread-local build of MPFR if other threads also change exponent bounds.
 
 Decimal transcendental functions without a native backend use an intermediate
@@ -115,7 +121,7 @@ MPFR approximation. The unary fallback starts at 512 bits and adds four bits per
 adjusted decimal exponent for large arguments. Large arguments and cancellation can
 amplify error. Composite functions and polynomial recurrences can round
 more than once. No universal correct-rounding claim applies to these paths.
-C++ bitwise operands must fit signed 64-bit integers. The optional extended.hpp adds FLINT real-order Bessel routines,
+The optional extended.hpp adds FLINT real-order Bessel routines,
 MPC complex functions, typed constants and checked integer adapters. Python floor division and modulo require finite inputs and a nonzero
 divisor. Prefer sequential accumulation for reproducible ordering.
 

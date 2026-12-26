@@ -7,9 +7,9 @@ not predict SQL Server or Oracle performance.
 
 ## Local check
 
-Use Python 3.12 with requirements.txt, pandas and python-flint. Run in the
-repository root. The recorded Windows x64 run used CPython 3.12.14, pandas
-3.0.1, gmpy2 2.3.2 and python-flint 0.9.0 on an Intel Core i5-12600HX.
+Use Python 3.12 or newer with requirements.txt, pandas and python-flint. Run in the
+repository root. The recorded Windows x64 run used CPython 3.15.2, pandas
+3.1.2, gmpy2 2.3.2 and python-flint 0.9.0 on an Intel Core i5-12600HX.
 
 ```sh
 python test_adapters.py
@@ -34,14 +34,14 @@ pandas, libraries and their shared pages. Memory values are process totals.
 
 |Format|Matches|Max error bound (ULP)|Batch (ms)|RSS before|RSS after|Peak|
 |---|---:|---:|---:|---:|---:|---:|
-|binary16|172|0.500000|4.753|68.02|68.66|69.57|
-|binary32|172|0.500000|4.957|69.18|69.82|70.19|
-|binary64|172|0.500000|5.293|68.32|68.96|69.64|
-|binary128|172|0.500000|5.682|68.05|68.70|69.58|
-|binary256|172|0.500000|6.125|68.36|69.00|69.84|
-|decimal32|172|0.496096|6.481|68.06|68.66|69.87|
-|decimal64|172|0.493894|6.851|68.21|68.83|69.66|
-|decimal128|172|0.497757|8.069|69.06|69.65|69.87|
+|binary16|172|0.500000|4.308|78.52|79.25|79.25|
+|binary32|172|0.500000|4.615|78.11|78.86|78.86|
+|binary64|172|0.500000|4.823|78.38|79.12|79.12|
+|binary128|172|0.500000|5.321|78.57|79.31|79.31|
+|binary256|172|0.500000|5.606|78.35|79.09|79.09|
+|decimal32|172|0.496096|7.745|78.48|79.14|79.14|
+|decimal64|172|0.493894|7.380|78.21|78.88|78.88|
+|decimal128|172|0.497757|8.258|78.27|78.95|78.95|
 
 The nine operands are 0.01, 0.1, 0.3, 0.5, 0.9, 1.25, 2.5, 3.75 and
 5.125. Each format has 36 basic arithmetic jobs with 0.75 as the second

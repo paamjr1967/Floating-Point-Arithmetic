@@ -58,7 +58,7 @@ fp_fixed(x,places) and fp_const(format,name) for conversion and constants.
 Hex here has no 0x prefix. fp_rotl, fp_rotr, fp_byteswap and fp_popcount
 operate directly on the word. Scales range from −300000 to 300000.
 
-Run python test_sql.py --accuracy with python-flint. SQLite 3.53.1 passed
+Run python test_sql.py --accuracy with python-flint. SQLite 3.53.4 passed
 the storage and function checks and 1,088 interval comparisons. On Windows,
 python bench_sql.py measures SELECT and fetchall on 2,000 rows per batch
 after inserting 100,000 rows in memory. See [measurements](ROUTINES.md).

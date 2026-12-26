@@ -19,7 +19,56 @@ arithmetic and interchange word. Object storage includes additional memory.
 | decimal64 | 10 | 16 | −383 to 384 | 10^-398 |
 | decimal128 | 10 | 34 | −6143 to 6144 | 10^-6176 |
 
+## Formats through 1024 bits
+
+The eight formats above remain the default set, `f.formats`. The width formulas
+of IEEE 754-2019 (tables 3.5 and 3.6) also give a type for every multiple of 32.
+
+| Family | Widths | p | emax | Bias |
+|---|---|---|---|---|
+| binary{k}, k ≥ 128 | 128, 160, ..., 1024 | k − round(4 log2 k) + 13 | 2^(k−p−1) − 1 | emax |
+| decimal{k}, k ≥ 32 | 32, 64, ..., 1024 | 9k/32 − 2 | 3 × 2^(k/16+3) | emax + p − 2 |
+
+```python
+T = f.binary_format(1024)      # the same type as f.binary1024, p = 997
+D = f.decimal_format(1024)     # the same type as f.decimal1024, p = 286
+print(T("0.1")+T("0.2")-T("0.3"), D("0.1")+D("0.2"), len(f.all_formats))
+```
+
+```cpp
+using T = fpa::binary<1024>;
+using D = fpa::decimal<864>;
+```
+
+* binary96 follows the same formula as an extension. IEEE 754 does not define it,
+  and `f.binary96.standard` is False.
+* decimal896 through decimal1024 exceed the exponent limit of libmpdec (10^18 − 1).
+  Python evaluates them with its pure Python decimal module, which is slower.
+  C++ rejects them at compile time.
+* gmpy2 evaluates functions such as sinh or cbrt within binary exponents of about
+  ±2^30. Beyond that range a wide decimal format raises OverflowError. Core
+  arithmetic, sqrt, exp, log, log10 and powers cover the full decimal range.
+  C++ has the same coverage. Its MPFR limit is about ±2^30 where long has 32 bits,
+  as on Windows, and the library throws std::overflow_error beyond it.
+* Exact ratios of extreme values, and sine or cosine of extreme angles, raise
+  OverflowError instead of exhausting memory.
+* The database adapters, the accuracy audit and the benchmarks use the eight formats.
+
+```sh
+# General formats need MPC and FLINT: mingw-w64-ucrt-x86_64-mpc and -flint in MSYS2.
+g++ -O2 -std=c++23 general.cpp -lflint -lmpc -lmpfr -lgmp -lmpdec -o general.exe
+python test_formats.py ./general.exe --accuracy
+```
+
 ## New in 2.1
+
+* Every width through 1024 bits, described above.
+* Decimal functions with a huge or tiny result, such as sinh of decimal32 1e7,
+  return at once. They could previously run without a practical time limit.
+* Invalid numeric text raises ValueError in every Python format. Decimal types
+  previously returned NaN. Underscores and hexadecimal literals are rejected.
+* pow follows IEEE 754-2019, 9.2.1, for x^0, 1^y, (−1)^±inf and powers of −0 and −inf.
+* C++ midpoint, and atan2 in the binary formats, round once.
 
 [Worker and database benchmarks](PROBES.md) distinguish local measurements
 from SQL Server and Oracle execution. The server scripts await live validation.
@@ -38,6 +87,7 @@ Use Python 3.12 or newer. Run these commands in the source directory.
 ```sh
 python -m pip install -r requirements.txt
 python verify.py
+python test_formats.py
 ```
 
 Pass strings to preserve the original decimal input. A Python float has

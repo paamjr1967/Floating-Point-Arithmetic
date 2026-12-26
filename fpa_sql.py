@@ -71,7 +71,7 @@ def _cot(x):
     if x.radix == 2:
         with x.context():
             return type(x)(g.cot(x._v))
-    with g.context(precision=f._bits(x)):
+    with f._ctx(f._bits(x, phase=(x,))):
         return f._rounded(type(x), g.cot(f._wide(x)))
 
 

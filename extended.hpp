@@ -8,11 +8,11 @@
 #include <numeric>
 
 namespace fpa {
-// Each constant is evaluated at 512 bits before conversion to T.
+// Each constant is evaluated at T::work_bits (512 or more) before conversion to T.
 template <class T> struct numbers {
   static T evaluate(char k) {
-    detail::range scope(-2000000, 2000000);
-    detail::real x(512);
+    detail::range scope;
+    detail::real x(T::work_bits);
     constexpr auto r = MPFR_RNDN;
     switch (k) {
     case 'u':
@@ -82,7 +82,7 @@ struct ball {
 template <class T, class F> T bessel(const T &nu, const T &x, F fn) {
   if (!nu.isfinite() || !x.isfinite())
     return T("nan");
-  range scope(-2000000, 2000000);
+  range scope;
   // Accept a Bessel result only if both enclosure endpoints agree in T.
   for (int k = 1; k <= 8; k *= 2) {
     int bits = k * std::max(nu.guard_bits(), x.guard_bits());
@@ -139,14 +139,14 @@ template <class T> struct complex {
     return {T::narrow(mpc_realref(z)), T::narrow(mpc_imagref(z))};
   }
   template <class F> complex unary(F f) const {
-    detail::range scope(-2000000, 2000000);
+    detail::range scope;
     detail::mpc_value a(bits()), z(bits());
     load(a.z);
     f(z.z, a.z, MPC_RNDNN);
     return read(z.z);
   }
   template <class F> complex binary(const complex &b, F f) const {
-    detail::range scope(-2000000, 2000000);
+    detail::range scope;
     int p = std::max(bits(), b.bits());
     detail::mpc_value u(p), v(p), z(p);
     load(u.z);
@@ -155,7 +155,7 @@ template <class T> struct complex {
     return read(z.z);
   }
   template <class F> T scalar(F f) const {
-    detail::range scope(-2000000, 2000000);
+    detail::range scope;
     detail::mpc_value a(bits());
     detail::real r(bits());
     load(a.z);
@@ -209,7 +209,7 @@ template <class T> struct complex {
   friend complex log10(const complex &a) { return a.unary(mpc_log10); }
 };
 template <class T> complex<T> polar(const T &r, const T &theta) {
-  detail::range scope(-2000000, 2000000);
+  detail::range scope;
   auto p = std::max(r.guard_bits(), theta.guard_bits());
   detail::real a(p), b(p), x(p), y(p);
   r.wide(a.v);

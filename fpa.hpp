@@ -29,9 +29,13 @@ struct range {
   std::lock_guard<std::recursive_mutex> guard{lock};
   mpfr_exp_t lo = mpfr_get_emin(), hi = mpfr_get_emax();
   mpfr_flags_t flags = mpfr_flags_save();
-  range(int a, int b) {
+  range(mpfr_exp_t a, mpfr_exp_t b) {
     mpfr_set_emin(a);
     mpfr_set_emax(b);
+  }
+  // Widest exponent range of the installed MPFR library, with clear flags.
+  range() : range(mpfr_get_emin_min(), mpfr_get_emax_max()) {
+    mpfr_clear_flags();
   }
   ~range() {
     mpfr_set_emin(lo);
@@ -66,10 +70,14 @@ inline void check(uint32_t status) {
 
 /** Bounded precision arithmetic. W is a format identifier in bits.
  * P counts radix digits. Min and Max are inclusive normal exponent bounds.
+ * Use fpa::binary<K> and fpa::decimal<K> to derive P, Min and Max from K.
  * Decimal input is parsed directly. Binary operations apply gradual underflow.
  * Use str() for round trips and fixed(n) for n fractional places.
  */
-template <int W, int P, int Min, int Max, int Base> class number {
+template <int W, int P, long long Min, long long Max, int Base> class number {
+  static_assert(Base == 2 || Max <= MPD_MAX_EMAX,
+                "libmpdec cannot represent this exponent range. The Python "
+                "module supports decimal896 through decimal1024.");
   static constexpr bool bin = Base == 2;
   static constexpr auto rnd = MPFR_RNDN;
   using dec = std::unique_ptr<mpd_t, decltype(&mpd_del)>;
@@ -86,17 +94,50 @@ template <int W, int P, int Min, int Max, int Base> class number {
   }
   storage x = init();
   std::shared_ptr<const std::bitset<W>> raw;
+  struct big {
+    mpz_t z;
+    big() { mpz_init(z); }
+    ~big() { mpz_clear(z); }
+    big(const big &) = delete;
+    big &operator=(const big &) = delete;
+  };
+  static std::string text(mpz_srcptr n) {
+    std::string s(mpz_sizeinbase(n, 10) + 2, '\0');
+    mpz_get_str(s.data(), 10, n);
+    s.resize(std::char_traits<char>::length(s.c_str()));
+    return s;
+  }
+  // Coefficient of a finite decimal value.
+  void digits(mpz_ptr z) const
+    requires(!bin)
+  {
+    const std::string s = str();
+    std::string d;
+    for (char c : s) {
+      if (c == 'e' || c == 'E')
+        break;
+      if (c >= '0' && c <= '9')
+        d += c;
+    }
+    mpz_set_str(z, d.c_str(), 10);
+  }
   static mpd_context_t context() {
     mpd_context_t c{};
-    mpd_ieee_context(&c, W);
+    c.prec = P;
+    c.emax = Max;
+    c.emin = Min;
+    c.round = MPD_ROUND_HALF_EVEN;
+    c.clamp = 1;
+    c.allcr = 1;
     return c;
   }
   template <class F> void apply(F fn) {
-    detail::range scope(Min - P + 2, Max + 1);
+    detail::range scope(mpfr_exp_t(Min - P + 2), mpfr_exp_t(Max + 1));
     int t = fn(x.v);
     mpfr_subnormalize(x.v, t, rnd);
   }
-  template <class F, class D> number calc(const number &y, F f, D d) const {
+  template <class F, class D>
+  number calc(const number &y, F f, [[maybe_unused]] D d) const {
     number z;
     if constexpr (bin)
       z.apply([&](auto r) { return f(r, x.v, y.x.v, rnd); });
@@ -110,16 +151,28 @@ template <int W, int P, int Min, int Max, int Base> class number {
   }
 
 public:
-  static constexpr int width = W, precision = P, emin = Min, emax = Max,
-                       radix = Base;
+  static constexpr int width = W, precision = P, radix = Base;
+  static constexpr long long emin = Min, emax = Max,
+                             bias = bin ? Max : Max + P - 2;
+  // Working bits for one evaluation, at least twice the target precision.
+  static constexpr int work_bits =
+      std::max(512, 2 * (bin ? P : P * 33220 / 10000 + 1) + 38);
   static constexpr int digits10 = bin ? (P - 1) * 30103 / 100000 : P;
   static constexpr int max_digits10 = bin ? 2 + P * 30103 / 100000 : P;
   // Retain low-order phase information when converting large decimal angles.
-  int guard_bits() const {
+  int guard_bits(bool phase = true) const {
     if constexpr (bin)
-      return 512;
-    else
-      return 512 + (isfinite() ? 4 * std::max(0, int(mpd_adjexp(x.get()))) : 0);
+      return work_bits;
+    else {
+      if (!isfinite() || *this == 0)
+        return work_bits;
+      const long long e = std::max(0LL, (long long)mpd_adjexp(x.get()));
+      if (!phase)
+        return work_bits + 4 * int(std::min(64LL, e));
+      if (e > (1 << 25))
+        throw std::overflow_error("angle too large for argument reduction");
+      return work_bits + 4 * int(e);
+    }
   }
   std::string fixed(int places) const {
     if (places < 0 || places > 100000)
@@ -131,6 +184,8 @@ public:
     } else {
       auto c = context();
       uint32_t status = 0;
+      if (isfinite() && *this != 0 && mpd_adjexp(x.get()) > 100000000)
+        throw std::length_error("fixed notation");
       auto spec = "." + std::to_string(places) + "f";
       s = mpd_qformat(x.get(), spec.c_str(), &c, &status);
       detail::check(status);
@@ -291,7 +346,7 @@ public:
     if constexpr (bin) {
       number z(a);
       z.raw.reset();
-      detail::range scope(Min - P + 2, Max + 1);
+      detail::range scope(mpfr_exp_t(Min - P + 2), mpfr_exp_t(Max + 1));
       if (abs(a) <= pow(number(2), Min) && abs(a) < 1 &&
           (abs(a) < pow(number(2), Min) || (a > 0) == (a > b))) {
         number step = pow(number(2), Min - P + 1);
@@ -318,6 +373,13 @@ public:
     else
       mpfr_set_str(z, str().c_str(), 10, rnd);
   }
+  // A format with a wider range than MPFR must not report a false infinity.
+  static void in_range() {
+    if constexpr (!bin)
+      if (Max > mpfr_get_emax_max() / 4 &&
+          (mpfr_overflow_p() || mpfr_underflow_p()))
+        throw std::overflow_error("exponent range of MPFR");
+  }
   static number narrow(mpfr_srcptr a) {
     if constexpr (bin) {
       number z;
@@ -325,12 +387,14 @@ public:
         return mpfr_check_range(r, mpfr_set(r, a, rnd), rnd);
       });
       return z;
-    } else
-      return number(detail::print(a, 100));
+    } else {
+      in_range();
+      return number(detail::print(a, 2 * P + 52));
+    }
   }
   template <class F> static number work(const number &a, const number &b, F f) {
-    detail::range scope(-2000000, 2000000);
-    const auto bits = std::max(a.guard_bits(), b.guard_bits());
+    detail::range scope;
+    const auto bits = std::max(a.guard_bits(false), b.guard_bits(false));
     detail::real u(bits), v(bits), z(bits);
     a.wide(u.v);
     b.wide(v.v);
@@ -342,13 +406,15 @@ public:
   }
   friend number hypot(const number &a, const number &b, const number &c) {
     return work(a, b, [&](auto z, auto x, auto y) {
-      detail::real t(512);
+      detail::real t(work_bits);
       c.wide(t.v);
       mpfr_hypot(z, x, y, rnd);
       mpfr_hypot(z, z, t.v, rnd);
     });
   }
   friend number atan2(const number &a, const number &b) {
+    if constexpr (bin)
+      return a.calc(b, mpfr_atan2, nullptr);
     return work(a, b, [](auto z, auto x, auto y) { mpfr_atan2(z, x, y, rnd); });
   }
   friend number remquo(const number &a, const number &b, int *q) {
@@ -367,14 +433,40 @@ public:
     if (t == 1)
       return b;
     return work(a, b, [&](auto z, auto x, auto y) {
-      detail::real u(512);
+      detail::real u(work_bits);
       t.wide(u.v);
       mpfr_sub(z, y, x, rnd);
       mpfr_fma(z, z, u.v, x, rnd);
     });
   }
   friend number midpoint(const number &a, const number &b) {
-    return lerp(a, b, number("0.5"));
+    number z;
+    if constexpr (bin) {
+      detail::real u(P), v(P);
+      {
+        detail::range scope;
+        mpfr_div_2ui(u.v, a.x.v, 1, rnd);
+        mpfr_div_2ui(v.v, b.x.v, 1, rnd);
+      }
+      z.apply([&](auto r) {
+        return mpfr_check_range(r, mpfr_add(r, u.v, v.v, rnd), rnd);
+      });
+    } else {
+      // Exact halves, followed by one rounded addition.
+      number u, v;
+      auto c = context(), full = context();
+      full.prec = P + 2;
+      full.emax = MPD_MAX_EMAX;
+      full.emin = MPD_MIN_EMIN;
+      full.clamp = 0;
+      uint32_t s = 0;
+      const number half("0.5");
+      mpd_qmul(u.x.get(), a.x.get(), half.x.get(), &full, &s);
+      mpd_qmul(v.x.get(), b.x.get(), half.x.get(), &full, &s);
+      mpd_qadd(z.x.get(), u.x.get(), v.x.get(), &c, &s);
+      detail::check(s);
+    }
+    return z;
   }
   friend number ldexp(const number &a, int n) {
     return work(a, 0,
@@ -399,8 +491,16 @@ public:
     return work(a, 0, [&](auto z, auto x, auto) {
       mpfr_exp_t k;
       mpfr_frexp(&k, z, x, rnd);
+      if (!std::in_range<int>(k))
+        throw std::overflow_error("exponent type");
       *n = int(k);
     });
+  }
+  long long exponent() const {
+    if constexpr (bin)
+      return (long long)mpfr_get_exp(x.v) - 1;
+    else
+      return mpd_adjexp(x.get());
   }
   friend int ilogb(const number &a) {
     if (a == 0)
@@ -409,15 +509,15 @@ public:
       return FP_ILOGBNAN;
     if (a.isinf())
       return INT_MAX;
-    if constexpr (bin)
-      return int(mpfr_get_exp(a.x.v)) - 1;
-    else
-      return int(mpd_adjexp(a.x.get()));
+    const auto e = a.exponent();
+    if (!std::in_range<int>(e))
+      throw std::overflow_error("exponent type");
+    return int(e);
   }
   friend number logb(const number &a) {
     if (a == 0)
       return number("-inf");
-    return a.isfinite() ? number(ilogb(a)) : abs(a);
+    return a.isfinite() ? number(a.exponent()) : abs(a);
   }
   number integral(int mode) const {
     if constexpr (bin) {
@@ -497,7 +597,7 @@ public:
       return 1;
     if (n > 1000000)
       throw std::out_of_range("polynomial degree");
-    detail::range scope(-2000000, 2000000);
+    detail::range scope;
     const auto bits = x.guard_bits();
     detail::real a(bits), b(bits), z(bits), u(bits), v(bits);
     x.wide(z.v);
@@ -533,11 +633,11 @@ public:
   }
   friend number cyl_bessel_j(int n, const number &a) {
     return a.unary(
-        [&](auto z, auto x, auto mode) { return mpfr_jn(z, n, x, mode); });
+        [&](auto z, auto x, auto mode) { return mpfr_jn(z, n, x, mode); }, true);
   }
   friend number cyl_neumann(int n, const number &a) {
     return a.unary(
-        [&](auto z, auto x, auto mode) { return mpfr_yn(z, n, x, mode); });
+        [&](auto z, auto x, auto mode) { return mpfr_yn(z, n, x, mode); }, true);
   }
 
   number operator-() const {
@@ -567,36 +667,101 @@ public:
     return a.calc(b, mpfr_div, mpd_qdiv);
   }
   friend number pow(const number &a, const number &b) {
+    if constexpr (!bin) {
+      // Exact cases of IEEE 754-2019, 9.2.1, that libmpdec reports as NaN.
+      if (!mpd_issnan(a.x.get()) && !mpd_issnan(b.x.get())) {
+        if (b == 0 || a == 1 || (a == -1 && b.isinf()))
+          return 1;
+        if (b.isinf() && a < 0)
+          return pow(-a, b);
+      }
+    }
     return a.calc(b, mpfr_pow, mpd_qpow);
   }
-  // Extended decimal quotient prevents Division_impossible for large ratios.
+  // Integer quotient (floor or nearest) and exact remainder, each rounded once.
+  // Modular reduction keeps the cost independent of the exponent gap.
   static std::pair<number, number>
   decimal_division(const number &a, const number &b, bool nearest,
-                   int *low = nullptr)
+                   int *low = nullptr, bool floored = true)
     requires(!bin)
   {
-    auto c = context();
-    c.prec = Max - Min + 2 * P + 8;
-    c.emax = 100000;
-    c.emin = -100000;
-    c.clamp = 0;
-    uint32_t status = 0;
-    number q, r, tmp, eight(8);
-    mpd_qdivmod(q.x.get(), r.x.get(), a.x.get(), b.x.get(), &c, &status);
-    if (nearest && a.isfinite() && b.isfinite() && b != 0) {
-      mpd_qrem_near(r.x.get(), a.x.get(), b.x.get(), &c, &status);
-      mpd_qsub(tmp.x.get(), a.x.get(), r.x.get(), &c, &status);
-      mpd_qdivint(q.x.get(), tmp.x.get(), b.x.get(), &c, &status);
-    } else if (!nearest && r != 0 && (a < 0) != (b < 0)) {
-      number one(1);
-      mpd_qsub(q.x.get(), q.x.get(), one.x.get(), &c, &status);
+    if (low)
+      *low = 0;
+    if (a.isnan() || b.isnan() || a.isinf() || b == 0)
+      return {a.isnan() || b.isnan() || (b == 0 && (a == 0 || a.isnan()))
+                  ? number("nan")
+                  : a / b,
+              number("nan")};
+    if (b.isinf()) {
+      const bool down = !nearest && floored && a != 0 && signbit(a) != signbit(b);
+      return {number(down ? -1 : 0), a};
     }
-    if (low) {
-      mpd_qrem(tmp.x.get(), q.x.get(), eight.x.get(), &c, &status);
-      *low = tmp.isfinite() ? int(tmp.integer()) : 0;
+    if (a == 0)
+      return {a / b, a};
+    big m, d, q, r, t;
+    a.digits(m.z);
+    b.digits(d.z);
+    const long long ea = a.x->exp, eb = b.x->exp, n = ea - eb;
+    const bool negative = signbit(a) != signbit(b);
+    long long tail = 0;
+    bool odd = false;
+    if (n < 0) {
+      // The quotient lies strictly between -1/2 and 1/2.
+      if (-n > P + 2)
+        return {number(!nearest && floored && negative ? -1 : 0), a};
+      mpz_ui_pow_ui(t.z, 10, (unsigned long)-n);
+      mpz_mul(d.z, d.z, t.z);
+      mpz_fdiv_qr(q.z, r.z, m.z, d.z);
+      odd = mpz_odd_p(q.z);
+      if (low)
+        *low = int(mpz_fdiv_ui(q.z, 8));
+    } else {
+      // Reduce modulo 8d to keep the low three quotient bits.
+      big full, power;
+      mpz_mul_2exp(full.z, d.z, 3);
+      mpz_set_str(power.z, std::to_string(n).c_str(), 10);
+      mpz_set_ui(t.z, 10);
+      mpz_powm(t.z, t.z, power.z, full.z);
+      mpz_mul(t.z, t.z, m.z);
+      mpz_fdiv_r(t.z, t.z, full.z);
+      mpz_fdiv_qr(q.z, r.z, t.z, d.z);
+      odd = mpz_odd_p(q.z);
+      if (low)
+        *low = int(mpz_get_ui(q.z));
+      const long long kept = std::min<long long>(n, 2 * P + 16);
+      mpz_ui_pow_ui(t.z, 10, (unsigned long)kept);
+      mpz_mul(t.z, t.z, m.z);
+      mpz_fdiv_qr(q.z, t.z, t.z, d.z);
+      tail = n - kept;
+      if (tail && mpz_sgn(t.z)) {
+        // A sticky digit represents the discarded nonzero part.
+        mpz_mul_ui(q.z, q.z, 10);
+        mpz_add_ui(q.z, q.z, 1);
+        --tail;
+      }
     }
-    detail::check(status);
-    return {number(q.str()), number(r.str())};
+    bool flip = false;
+    if (mpz_sgn(r.z)) {
+      mpz_mul_2exp(t.z, r.z, 1);
+      const int half = mpz_cmp(t.z, d.z);
+      if (nearest ? half > 0 || (half == 0 && odd) : floored && negative) {
+        if (!tail)
+          mpz_add_ui(q.z, q.z, 1);
+        if (low)
+          *low = (*low + 1) % 8;
+        if (nearest) {
+          mpz_sub(r.z, d.z, r.z);
+          flip = true;
+        }
+      }
+    }
+    if (low && negative)
+      *low = -*low;
+    const bool sign = signbit(a) != flip;
+    return {number((negative ? "-" : "") + text(q.z) + "E" +
+                   std::to_string(tail)),
+            number((sign ? "-" : "") + text(r.z) + "E" +
+                   std::to_string(std::min(ea, eb)))};
   }
   friend number remainder(const number &a, const number &b) {
     if constexpr (bin)
@@ -608,7 +773,7 @@ public:
     if constexpr (bin)
       return a.calc(b, mpfr_fmod, mpd_qrem);
     else
-      return decimal_division(a, b, false).second;
+      return decimal_division(a, b, false, nullptr, false).second;
   }
   friend number operator%(const number &a, const number &b) {
     number r = fmod(a, b);
@@ -618,7 +783,7 @@ public:
     if constexpr (!bin) {
       return decimal_division(a, b, false).first;
     } else {
-      detail::range scope(-1000000, 1000000);
+      detail::range scope;
       detail::real q(2 * P + 2);
       mpfr_div(q.v, a.x.v, b.x.v, MPFR_RNDD);
       mpfr_floor(q.v, q.v);
@@ -653,13 +818,6 @@ public:
   using word_type = std::bitset<W>;
 
 private:
-  struct big {
-    mpz_t z;
-    big() { mpz_init(z); }
-    ~big() { mpz_clear(z); }
-    big(const big &) = delete;
-    big &operator=(const big &) = delete;
-  };
   static word_type coefficient(const std::string &text) {
     big n;
     if (mpz_set_str(n.z, text.c_str(), 10))
@@ -679,7 +837,7 @@ private:
     return buf;
   }
   static word_type low(int n) { return (~word_type{}) >> (W - n); }
-  static constexpr int k = W == 32 ? 23 : W == 64 ? 53 : 113;
+  static constexpr int k = W - 7 - W / 16;
 
 public:
   /** IEEE interchange word. Decimal formats use binary integer decimal (BID).
@@ -723,7 +881,7 @@ public:
         out[W - 7] = mpd_issnan(x.get());
         return out | (word_type(31) << (W - 6)) | c;
       }
-      word_type q(x->exp - Min + P - 1);
+      word_type q((unsigned long long)(x->exp - Min + P - 1));
       if (!c[k])
         return out | (q << k) | c;
       return out | (word_type(3) << (W - 3)) | (q << (k - 2)) |
@@ -746,7 +904,7 @@ public:
           m[f] = true;
         const auto literal = sign + m.to_string() + "@" +
                              std::to_string(Min + std::max(0, exp - 1) - f);
-        detail::range scope(Min - P + 2, Max + 1);
+        detail::range scope(mpfr_exp_t(Min - P + 2), mpfr_exp_t(Max + 1));
         if (mpfr_set_str(z.x.v, literal.c_str(), 2, rnd))
           throw std::invalid_argument("binary field");
       }
@@ -767,7 +925,8 @@ public:
         auto digits = decimal_text(c);
         if (digits.size() > P)
           digits = "0";
-        int q = int(((w >> shift) & low(W - k - 1)).to_ulong()) + Min - P + 1;
+        long long q =
+            (long long)((w >> shift) & low(W - k - 1)).to_ullong() + Min - P + 1;
         z = number(sign + digits + "E" + std::to_string(q));
       }
     }
@@ -860,41 +1019,60 @@ public:
   }
   std::size_t popcount() const { return bits().count(); }
 
-  template <class F> number unary(F f) const {
+  template <class F> number unary(F f, bool phase = false) const {
     if constexpr (bin) {
       number z;
       z.apply([&](auto r) { return f(r, x.v, rnd); });
       return z;
     } else {
-      detail::range scope(-1000000, 1000000);
-      detail::real a(guard_bits());
+      detail::range scope;
+      detail::real a(guard_bits(phase));
       mpfr_set_str(a.v, str().c_str(), 10, rnd);
       f(a.v, a.v, rnd);
-      return number(detail::print(a.v, 120));
+      return narrow(a.v);
     }
+  }
+  // Correctly rounded decimal function, free of the MPFR exponent range.
+  template <class F> number native(F f) const {
+    number z;
+    auto c = context();
+    uint32_t s = 0;
+    f(z.x.get(), x.get(), &c, &s);
+    detail::check(s);
+    return z;
   }
   friend number sqrt(const number &a) {
     if constexpr (bin)
       return a.unary(mpfr_sqrt);
     else {
-      number z;
-      auto c = context();
-      uint32_t s = 0;
-      mpd_qsqrt(z.x.get(), a.x.get(), &c, &s);
-      detail::check(s);
-      return z;
+      return a.native(mpd_qsqrt);
     }
   }
   friend number cbrt(const number &a) { return a.unary(mpfr_cbrt); }
-  friend number exp(const number &a) { return a.unary(mpfr_exp); }
+  friend number exp(const number &a) {
+    if constexpr (bin)
+      return a.unary(mpfr_exp);
+    else
+      return a.native(mpd_qexp);
+  }
   friend number expm1(const number &a) { return a.unary(mpfr_expm1); }
-  friend number log(const number &a) { return a.unary(mpfr_log); }
+  friend number log(const number &a) {
+    if constexpr (bin)
+      return a.unary(mpfr_log);
+    else
+      return a.native(mpd_qln);
+  }
   friend number log1p(const number &a) { return a.unary(mpfr_log1p); }
   friend number log2(const number &a) { return a.unary(mpfr_log2); }
-  friend number log10(const number &a) { return a.unary(mpfr_log10); }
-  friend number sin(const number &a) { return a.unary(mpfr_sin); }
-  friend number cos(const number &a) { return a.unary(mpfr_cos); }
-  friend number tan(const number &a) { return a.unary(mpfr_tan); }
+  friend number log10(const number &a) {
+    if constexpr (bin)
+      return a.unary(mpfr_log10);
+    else
+      return a.native(mpd_qlog10);
+  }
+  friend number sin(const number &a) { return a.unary(mpfr_sin, true); }
+  friend number cos(const number &a) { return a.unary(mpfr_cos, true); }
+  friend number tan(const number &a) { return a.unary(mpfr_tan, true); }
   friend number asin(const number &a) { return a.unary(mpfr_asin); }
   friend number acos(const number &a) { return a.unary(mpfr_acos); }
   friend number atan(const number &a) { return a.unary(mpfr_atan); }
@@ -910,14 +1088,54 @@ public:
   friend number lngamma(const number &a) { return a.unary(mpfr_lngamma); }
 };
 
-using binary16 = number<16, 11, -14, 15, 2>;
-using binary32 = number<32, 24, -126, 127, 2>;
-using binary64 = number<64, 53, -1022, 1023, 2>;
-using binary128 = number<128, 113, -16382, 16383, 2>;
-using binary256 = number<256, 237, -262142, 262143, 2>;
-using decimal32 = number<32, 7, -95, 96, 10>;
-using decimal64 = number<64, 16, -383, 384, 10>;
-using decimal128 = number<128, 34, -6143, 6144, 10>;
+namespace detail {
+// round(4*log2(k)) - 13. The rounded value r is the least integer with
+// k**8 < 2**(2r+1). Each power of k is exact in double through k = 1024.
+constexpr int exponent_bits(int k) {
+  double target = 1, bound = 2;
+  for (int i = 0; i < 8; ++i)
+    target *= k;
+  int r = 0;
+  for (; target > bound; ++r)
+    bound *= 4;
+  return r - 13;
+}
+template <int K> struct layout {
+  static_assert(K == 16 || (K >= 32 && K <= 1024 && K % 32 == 0),
+                "width must be 16 or a multiple of 32 through 1024");
+  static constexpr int w = K == 16   ? 5
+                           : K == 32 ? 8
+                                     : exponent_bits(K);
+  static constexpr long long bmax = (1LL << (w - 1)) - 1;
+  // Clamped for the widths that the static assertion in number rejects.
+  static constexpr long long dmax =
+      K <= 864 ? 3LL << (K / 16 + 3) : std::numeric_limits<long long>::max();
+};
+} // namespace detail
+
+/** Interchange formats of IEEE 754-2019, tables 3.5 and 3.6.
+ * binary<96> extends the same formula. The standard does not define it.
+ */
+template <int K>
+using binary = number<K, K - detail::layout<K>::w, 1 - detail::layout<K>::bmax,
+                      detail::layout<K>::bmax, 2>;
+template <int K>
+  requires(K >= 32)
+using decimal = number<K, 9 * K / 32 - 2, 1 - detail::layout<K>::dmax,
+                       detail::layout<K>::dmax, 10>;
+
+using binary16 = binary<16>;
+using binary32 = binary<32>;
+using binary64 = binary<64>;
+using binary128 = binary<128>;
+using binary256 = binary<256>;
+using binary512 = binary<512>;
+using binary1024 = binary<1024>;
+using decimal32 = decimal<32>;
+using decimal64 = decimal<64>;
+using decimal128 = decimal<128>;
+using decimal256 = decimal<256>;
+using decimal512 = decimal<512>;
 
 template <class T> using matrix = std::vector<std::vector<T>>;
 template <class T> matrix<T> matmul(const matrix<T> &a, const matrix<T> &b) {

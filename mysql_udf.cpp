@@ -84,7 +84,7 @@ template <class T> T places(const T &x, int n, bool truncate) {
     }
     return T((signbit(x) ? "-" : "") + coeff + "E" + std::to_string(-n));
   } else {
-    detail::range scope(-2000000, 2000000);
+    detail::range scope;
     int p = 512 + 4 * std::abs(n);
     detail::real a(p), scale(p);
     x.wide(a.v);
@@ -109,7 +109,7 @@ std::string scalar(const std::string &op, const std::string &x,
                    const std::string &y, int count) {
   auto word = [](const T &z) { return "0x" + z.hex(); };
   if (op == "pi" || op == "rand" || op == "random") {
-    detail::range scope(-2000000, 2000000);
+    detail::range scope;
     detail::real v(512);
     if (op == "pi")
       mpfr_const_pi(v.v, R);
@@ -150,7 +150,7 @@ std::string scalar(const std::string &op, const std::string &x,
   if (op == "ln")
     return word(log(a));
   if (op == "cot")
-    return word(a.unary(mpfr_cot));
+    return word(a.unary(mpfr_cot, true));
   if (op == "abs")
     return word(abs(a));
   if (op == "floor")
@@ -176,7 +176,7 @@ std::string scalar(const std::string &op, const std::string &x,
   if (op == "atan")
     return word(atan(a));
   if (op == "radians" || op == "degrees") {
-    detail::range scope(-2000000, 2000000);
+    detail::range scope;
     detail::real v(a.guard_bits()), k(a.guard_bits());
     a.wide(v.v);
     mpfr_const_pi(k.v, R);
@@ -233,7 +233,7 @@ template <class T> std::string reduce(const State &s) {
     }
     return "0x" + out.hex();
   }
-  detail::range scope(-2000000, 2000000);
+  detail::range scope;
   detail::real sum(640), avg(640), v(640), m2(640), delta(640), term(640);
   mpfr_set_zero(sum.v, 1);
   mpfr_set_zero(avg.v, 1);

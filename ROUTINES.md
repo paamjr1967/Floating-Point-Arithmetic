@@ -5,6 +5,9 @@
 Throughout this guide T is one of binary16, binary32, binary64, binary128,
 binary256, decimal32, decimal64 or decimal128. In Python import fpa as f.
 In C++ include fpa.hpp and write, for example, using T = fpa::binary64.
+The same interface applies to every width returned by f.binary_format(k),
+f.decimal_format(k), fpa::binary<K> and fpa::decimal<K>. See README.md.
+Each type exposes radix, width, precision (p in Python), emin, emax and bias.
 Use strings such as T("0.1") to compare languages without a host literal conversion.
 The format table in README.md gives exponent bounds. The storage is dynamic.
 
@@ -72,7 +75,7 @@ A shift by W or more returns the all-zero word.
 |byteswap(), popcount()|Reverse the byte order or return the count of one bits.|
 
 The decimal layout uses binary integer decimal (BID). The exponent biases
-are 101, 398 and 6176. The two steering bits select the coefficient layout.
+are 101, 398 and 6176, and emax + p − 2 for a general width. The two steering bits select the coefficient layout.
 A raw word retains signed zeros, signaling or quiet NaN fields and even
 noncanonical encodings. Numerical arithmetic can replace the original word.
 Use word equality to test a payload. Floating-point equality treats +0 and

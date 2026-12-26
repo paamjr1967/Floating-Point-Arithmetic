@@ -1,0 +1,3 @@
+-r requirements.txt
+pandas
+python-flint==0.9.0

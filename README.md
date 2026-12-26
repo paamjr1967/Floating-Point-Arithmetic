@@ -1,6 +1,8 @@
 # Floating-Point-Arithmetic
 
-Version 1.0.0 • MIT
+Version 1.1.0 • MIT
+
+See [the routine reference](ROUTINES.md) for signatures, domain restrictions, accuracy and timing commands.
 
 This small Python and C++23 library compares arithmetic in eight bounded formats.
 Each name denotes a distinct numeric type. The widths describe the target
@@ -53,10 +55,10 @@ Three-argument pow and bit operators require integral operands and return
 integers. They act on values, never on the raw representation.
 Use f.sqrt, f.frexp, f.remainder, f.hypot and other fpa functions in place
 of math calls that would convert to float. f.constant(T, name) accepts pi,
-e, tau, inf and nan. Plain f.pi, f.e and f.tau are native constants.
-f.Decimal, f.Fraction, f.cmath, f.statistics and f.random expose the standard
-modules or constructors. For example, f.cmath.sqrt(complex(-1, 0)) gives 1j.
-Complex arithmetic and the random source use native precision. Sample variance
+e, tau, ln2, ln10, sqrt2, sqrt3, phi, egamma, inf and nan.
+Use f.Complex(T, 3, 4) and f.cmath.sqrt for typed complex arithmetic.
+Native f.pi, f.e and f.tau remain binary64. The sample generator uses seeded
+integer bits and extended-precision transformations. Sample variance
 requires two values. The regression model requires a nonconstant predictor.
 
 ## Quick start in C++23
@@ -109,13 +111,12 @@ exception flag API or every IEEE rounding direction. It is not a conformance sui
 Use a thread-local build of MPFR if other threads also change exponent bounds.
 
 Decimal transcendental functions without a native backend use an intermediate
-MPFR approximation. The working precision for these unary operations is 237
-bits in Python and 256 bits in C++. Large arguments and cancellation can
+MPFR approximation. The unary fallback starts at 512 bits and adds four bits per positive
+adjusted decimal exponent for large arguments. Large arguments and cancellation can
 amplify error. Composite functions and polynomial recurrences can round
 more than once. No universal correct-rounding claim applies to these paths.
-C++ bitwise operands must fit signed 64-bit integers. Bessel J and Y take integer
-orders. Decimal C++ floor division and fmod require a representable integral
-quotient. Python floor division and modulo require finite inputs and a nonzero
+C++ bitwise operands must fit signed 64-bit integers. The optional extended.hpp adds FLINT real-order Bessel routines,
+MPC complex functions, typed constants and checked integer adapters. Python floor division and modulo require finite inputs and a nonzero
 divisor. Prefer sequential accumulation for reproducible ordering.
 
 ## Reproduction
@@ -124,8 +125,18 @@ verify.py checks every binary16 conversion pattern using Python struct,
 classifying NaNs without comparing their payloads. The finite arithmetic
 test uses seed 754, 250 pairs for each format and four operations. It compares
 stored operands with Fraction arithmetic independently rounded on a normal
-grid. It also checks selected boundary and mathematical cases. These are
-local tests, not performance measurements or independent backend validation.
+grid. It also checks selected boundary and mathematical cases. For the extended tests install MPC and FLINT development packages plus
+python-flint 0.9.0. The core checks above do not require them.
+
+```sh
+python -m pip install python-flint==0.9.0
+g++ -std=c++23 audit.cpp -lflint -lmpc -lmpfr -lgmp -lmpdec -o audit.exe
+python accuracy.py ./audit.exe --csv results.csv
+```
+
+The extended audit compares constants, real functions and complex components
+against Arb enclosures. See [ROUTINES.md](ROUTINES.md) for the 90-place check,
+Windows memory and timing measurements, and limitations.
 
 References: [IEEE 754-2019](https://standards.ieee.org/ieee/754/6210/),
 [MPFR](https://www.mpfr.org/), [libmpdec](https://www.bytereef.org/mpdecimal/),

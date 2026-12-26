@@ -22,7 +22,67 @@ def nearest(x, base, p):
     return round(x/step)*step
 
 
+def interface(T):
+    """Exercise operators and routines with target-format operands."""
+    x, y = T(7), T(2)
+    assert (x+y, x-y, x*y, x/y, x//y, x%y, x**y) == (9, 5, 14, T("3.5"), 3, 1, 49)
+    assert (7+x, 9-x, 3*y, 7/y, 7//y, 7%y, 2**y) == (14, 2, 6, T("3.5"), 3, 1, 4)
+    assert x > y and x >= y and y < x and y <= x and x != y
+    z = x
+    z += y
+    z -= y
+    z *= y
+    z /= y
+    z //= y
+    z %= y
+    z **= y
+    assert type(z) is T and z == 1
+    assert (x&y, x|y, x^y, ~x, x<<y, x>>y) == (2, 7, 5, -8, 28, 1)
+    assert abs(-x) == f.fabs(-x) == x and min(x, y) == y and max(x, y) == x
+    assert f.pow(y, x) == 128 and f.pow(y, x, T(5)) == 3
+    assert round(T("1.25"), 1) == T("1.2") and f.copysign(y, -x) == -2
+    assert f.floor(-x/y) == -4 and f.trunc(-x/y) == -3 and f.ceil(x/y) == 4
+    assert f.factorial(T(5)) == 120 and f.comb(x, y) == 21 and f.perm(x, y) == 42
+    assert f.gcd(x, y) == 1 and f.lcm(x, y) == 14 and f.prod([x,y]) == 14
+    assert f.isinf(f.constant(T,"inf")) and f.isnan(f.constant(T,"nan"))
+    assert f.log(T(8), y) == 3 and f.log1p(T(0)) == 0 and f.expm1(T(0)) == 0
+    assert f.isclose(T("0.25"), T("0.26"), abs_tol=T("0.02"))
+    assert not f.isclose(x, y)
+    assert T(x.to_decimal()) == x and T(Q(1, 4)).fraction() == Q(1,4)
+    assert format(T("1.25"), ".4f") == "1.2500"
+    if T.radix == 10:
+        assert f.fmod(T("0.3"), T("0.1")) == f.remainder(T("0.3"), T("0.1")) == 0
+        assert f.fmod(T("1e80"), T(3)) == 1
+    v = [T(1), T(2), T(3)]
+    assert f.mean(v) == f.median(v) == 2 and f.mode(v+[y]) == 2
+    assert f.variance(v) == f.stdev(v) == 1
+    assert f.stdev([T(-1000), T(1000)]).isfinite()
+    for name, args in (("random", ()), ("uniform", (0, 1)), ("gauss", (0, 1)),
+                       ("normalvariate", (0, 1)), ("expovariate", (2,)),
+                       ("betavariate", (2, 3)), ("triangular", (0, 1, "0.3"))):
+        xs = f.sample(T, 16, 42, name, *args)
+        assert xs == f.sample(T, 16, 42, name, *args)
+        assert all(type(i) is T and i.isfinite() for i in xs)
+        if name in ("random","uniform","betavariate","triangular"):
+            assert all(0 <= i <= 1 for i in xs)
+    w = f.Complex(T, 3, 4)
+    assert abs(w) == 5 and w/w == 1 and w*w.conjugate() == 25
+    assert y+w == w+y and y*w == w*y and y-w == -(w-y)
+    assert w+w-w == w and w**2 == f.Complex(T, -7, 24)
+    assert f.cmath.polar(w)[0] == 5 and f.cmath.rect(T(1), T(0)) == 1
+    assert f.cmath.phase(f.Complex(T, 1)) == 0 and f.cmath.isfinite(w)
+    assert f.cmath.isinf(f.Complex(T, "inf")) and f.cmath.isnan(f.Complex(T, "nan"))
+    assert f.cmath.isclose(w, w) and not f.cmath.isclose(w, -w)
+    assert f.cmath.sqrt(T(-1)) == f.Complex(T, 0, 1)
+    assert f.cmath.log(f.Complex(T, 8), T(2)) == 3
+    A = T(T.radix)**T.p
+    assert sum([A,T(1),-A]) == 0 and sum([A,-A,T(1)]) == f.fsum([A,T(1),-A]) == 1
+    assert (f.Matrix(T, [[A,1,-A]]) @ f.Matrix(T, [[1],[1],[1]])).rows[0][0] == 0
+
+
+
 def check(T):
+    interface(T)
     b = T(T.radix)
     half = b**(1-T.p)/2
     assert 1+half == 1 and 1+3*half == 1+4*half
@@ -87,3 +147,4 @@ if __name__ == "__main__":
     print("8000 rational comparisons passed")
     if cpp:
         print("24 C++ comparisons passed")
+

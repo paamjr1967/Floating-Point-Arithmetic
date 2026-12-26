@@ -1,5 +1,5 @@
 """Format-specific arithmetic. Use strings for decimal literals."""
-import cmath
+import cmath as _native_cmath
 import decimal
 import math
 import operator
@@ -9,7 +9,7 @@ from decimal import Decimal, localcontext
 from fractions import Fraction
 import gmpy2 as g
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 
 def _ratio(x):
@@ -17,6 +17,12 @@ def _ratio(x):
 
 
 class Number:
+    """Base class for immutable-style scalar arithmetic.
+
+    Construct through a concrete format. Strings retain the decimal input.
+    Conversion between two library formats must be explicit. Read the exact
+    stored value with fraction() or to_decimal(). Nonfinite ratios are invalid.
+    """
     __slots__ = ("_v",)
 
     @classmethod
@@ -51,6 +57,24 @@ class Number:
     def isnan(self): return self._v.is_nan()
     def __bool__(self): return bool(self._v)
     def __str__(self): return str(self._v)
+    def __format__(self, spec):
+        if not spec:
+            return str(self)
+        with self.context():
+            return format(self._v, spec)
+
+    def to_decimal(self):
+        """Exact finite conversion, including subnormals."""
+        if self.radix == 10:
+            return self._v
+        if not self or not self.isfinite():
+            return Decimal(str(self))
+        a, b = self.as_integer_ratio()
+        with localcontext() as ctx:
+            ctx.prec = abs(a).bit_length() + b.bit_length() + 4
+            ctx.Emin, ctx.Emax = -1000000, 1000000
+            return Decimal(a) / Decimal(b)
+
     def __repr__(self): return f"{type(self).__name__}('{self}')"
     def __float__(self): return float(self._v)
     def __int__(self): return int(self.fraction())
@@ -75,6 +99,8 @@ class Number:
         return type(self)(x)
 
     def _op(self, x, op):
+        if isinstance(x, Complex):
+            return NotImplemented
         y = self._cast(x)
         with self.context():
             return type(self)(op(self._v, y._v))
@@ -88,6 +114,8 @@ class Number:
         return -self if self._v.is_signed() else self
 
     def __pow__(self, x, mod=None):
+        if isinstance(x, Complex) and mod is None:
+            return NotImplemented
         if mod is not None:
             return pow(operator.index(self), operator.index(x), operator.index(mod))
         if self._cast(x) == type(self)("0.5"):
@@ -170,7 +198,13 @@ class decimal128(Number):
 formats = (binary16, binary32, binary64, binary128, binary256, decimal32, decimal64, decimal128)
 
 
+for _T in formats:
+    _T.digits10 = _T.p if _T.radix == 10 else (_T.p-1)*30103//100000
+    _T.max_digits10 = _T.p if _T.radix == 10 else 2+_T.p*30103//100000
+
+
 class Matrix:
+    """Rectangular, nonempty rows converted to T. @ uses rounded dot products."""
     def __init__(self, T, rows):
         self.T = T
         self.rows = tuple(tuple(T(x) for x in row) for row in rows)
@@ -191,15 +225,38 @@ def _wide(x):
     return g.mpfr(g.mpq(*x.as_integer_ratio()))
 
 
+def _bits(*xs):
+    # Large decimal arguments need enough bits to retain the phase.
+    return 512 + 4*max([0] + [v._v.adjusted() for v in xs
+                               if v.radix == 10 and v.isfinite()])
+
+
+def _rounded(T, v):
+    if not v or not g.is_finite(v):
+        return T(str(v))
+    return T(_ratio(v))
+
+
 def _real(name, x, *args):
     if not isinstance(x, Number):
         return getattr(math, name)(x, *args)
     T = type(x)
     values = [x] + [x._cast(y) for y in args]
+    if name in ("fmod", "remainder"):
+        y = values[1]
+        if not y or x.isinf() or x.isnan() or y.isnan():
+            return T("nan")
+        if y.isinf():
+            return x
+        a, b = x.fraction(), y.fraction()
+        q = int(a/b) if name == "fmod" else round(a/b)
+        result = T(a-q*b)
+        return result if result else copysign(result, x)
     if x.radix == 10 and name in ("sqrt", "exp", "log", "log10") and not args:
         with T.context() as ctx:
             return T(getattr(ctx, "ln" if name == "log" else name)(x._v))
-    with g.ieee(256) if x.radix == 10 else T.context():
+    wide = x.radix == 10 or name in ("degrees", "radians") or (name == "log" and args)
+    with g.context(precision=_bits(*values)) if wide else T.context():
         vs = [_wide(y) if x.radix == 10 else y._v for y in values]
         if name == "lgamma":
             z = g.lgamma(vs[0])[0]
@@ -207,13 +264,16 @@ def _real(name, x, *args):
             z = g.log(vs[0]) / g.log(vs[1])
         else:
             z = getattr(g, name)(*vs)
-        return T(str(z) if x.radix == 10 else z)
+        return _rounded(T, z) if wide else T(z)
 
 
 def _function(name):
     def evaluate(x, *args):
         return _real(name, x, *args)
     evaluate.__name__ = name
+    evaluate.__doc__ = (f"Evaluate {name} in the first argument’s format. "
+                        "Angles use radians except for degrees/radians. "
+                        "See ROUTINES.md for argument order and domains.")
     return evaluate
 
 
@@ -237,18 +297,25 @@ from math import ceil, floor, trunc, factorial, comb, perm, gcd, lcm, prod, inf,
 
 
 def constant(T, name):
-    with g.ieee(256):
-        return T(str({"pi": g.const_pi(), "e": g.exp(1), "tau": 2*g.const_pi(),
-                      "inf": inf, "nan": nan}[name]))
+    """Evaluate each constant before rounding once to the selected type."""
+    with g.context(precision=512):
+        values = {"pi": g.const_pi, "e": lambda: g.exp(1), "tau": lambda: 2*g.const_pi(),
+                  "ln2": g.const_log2, "ln10": lambda: g.log(10), "sqrt2": lambda: g.sqrt(2),
+                  "sqrt3": lambda: g.sqrt(3), "phi": lambda: (1+g.sqrt(5))/2,
+                  "egamma": g.const_euler, "inf": lambda: g.mpfr("inf"),
+                  "nan": lambda: g.mpfr("nan")}
+        return _rounded(T, values[name]())
 
 
 def modf(x):
+    """Return fractional and integral components with the input sign."""
     if not isfinite(x):
         return (x if isnan(x) else copysign(type(x)(), x)), x
     return copysign(x-int(x), x), copysign(type(x)(int(x)), x)
 
 
 def frexp(x):
+    """Return the target mantissa and integer exponent for a power-of-two decomposition."""
     if not x or not isfinite(x):
         return x, 0
     a, b = abs(x).as_integer_ratio()
@@ -258,6 +325,7 @@ def frexp(x):
 
 
 def fsum(xs):
+    """Accumulate finite stored values as exact fractions, then round once."""
     xs = list(xs)
     if not xs or not isinstance(xs[0], Number):
         return math.fsum(xs)
@@ -269,6 +337,7 @@ def fsum(xs):
 
 
 def hypot(*xs):
+    """Euclidean norm with extended intermediate precision and target-type output."""
     if not xs or not isinstance(xs[0], Number):
         return math.hypot(*xs)
     T = type(xs[0])
@@ -276,13 +345,14 @@ def hypot(*xs):
     if any(map(isinf, vals)): return T("inf")
     if any(map(isnan, vals)): return T("nan")
     with g.context(precision=max(256, 2*T.p+32)):
-        return T(str(g.sqrt(sum(_wide(v)**2 for v in vals))))
+        return _rounded(T, g.sqrt(sum(_wide(v)**2 for v in vals)))
 
 
 def dist(a, b): return hypot(*(x-y for x, y in zip(a, b, strict=True)))
 
 
 def isclose(a, b, *, rel_tol=1e-9, abs_tol=0):
+    """Compare exact finite ratios using relative and absolute tolerances."""
     if min(rel_tol, abs_tol) < 0:
         raise ValueError("negative tolerance")
     if a == b: return True
@@ -297,10 +367,11 @@ def describe(xs):
     T = type(xs[0])
     q = [x.fraction() for x in xs]
     return {key: T(getattr(statistics, key)(q)) for key in ("mean", "median", "mode", "variance")} | {
-        "stdev": sqrt(T(statistics.variance(q)))}
+        "stdev": stdev(xs)}
 
 
 def regression(xs, ys):
+    """Return slope and intercept from paired finite samples with distinct predictors."""
     x, y = list(xs), list(ys)
     if len(x) != len(y) or len(x) < 2: raise ValueError("paired data required")
     T = type(x[0])
@@ -310,8 +381,178 @@ def regression(xs, ys):
     return T(m), T(b-m*a)
 
 
+def _stat(xs, op):
+    xs = list(xs)
+    if not xs:
+        raise statistics.StatisticsError("empty sample")
+    first = xs[0]
+    return type(first)(op([first._cast(x).fraction() for x in xs]))
+
+
+def mean(xs): return _stat(xs, statistics.mean)
+def median(xs): return _stat(xs, statistics.median)
+def mode(xs): return _stat(xs, statistics.mode)
+def variance(xs): return _stat(xs, statistics.variance)
+
+
+def stdev(xs):
+    """Sample deviation. Take the square root before conversion to the destination type."""
+    xs = list(xs)
+    q = statistics.variance([xs[0]._cast(x).fraction() for x in xs])
+    with g.context(precision=640):
+        return _rounded(type(xs[0]), g.sqrt(g.mpfr(g.mpq(q.numerator, q.denominator))))
+
+
 def sample(T, n, seed=0, distribution="random", *args):
+    """Use seeded integer bits, then transform in extended precision."""
     rng = random.Random(seed)
-    if distribution not in ("random", "uniform", "gauss", "expovariate", "betavariate", "triangular"):
-        raise ValueError("unsupported distribution")
-    return [T(getattr(rng, distribution)(*args)) for _ in range(n)]
+    bits = 512
+    with g.context(precision=bits):
+        def u():
+            return g.mpfr(2*rng.getrandbits(bits-1)+1) / (1 << bits)
+
+        def normal():
+            return g.sqrt(-2*g.log(u())) * g.cos(2*g.const_pi()*u())
+
+        def gamma_sample(shape):
+            if shape < 1:
+                return gamma_sample(shape+1)*u()**(1/shape)
+            d = shape-g.mpfr(1)/3
+            c = 1/g.sqrt(9*d)
+            while True:
+                z = normal()
+                if 1+c*z <= 0:
+                    continue
+                v = (1+c*z)**3
+                if g.log(u()) < z*z/2+d*(1-v+g.log(v)):
+                    return d*v
+
+        def draw():
+            if distribution == "random" and not params:
+                return u()
+            if distribution == "uniform":
+                a, b = params
+                return a+(b-a)*u()
+            if distribution in ("gauss", "normalvariate"):
+                mu, sigma = params or (0, 1)
+                return mu+sigma*normal()
+            if distribution == "expovariate":
+                rate, = params or (1,)
+                if not rate:
+                    raise ValueError("zero rate")
+                return -g.log(u())/rate
+            if distribution == "betavariate":
+                a, b = params
+                if min(a, b) <= 0:
+                    raise ValueError("positive shape required")
+                x, y = gamma_sample(a), gamma_sample(b)
+                if not x+y:
+                    raise ArithmeticError("beta samples underflowed")
+                return x/(x+y)
+            if distribution == "triangular":
+                a, b, *m = params or (g.mpfr(0), g.mpfr(1))
+                mid = m[0] if m else (a+b)/2
+                if not a <= mid <= b or len(m) > 1:
+                    raise ValueError("invalid triangular parameters")
+                if a == b:
+                    return a
+                v = u()
+                if v < (mid-a)/(b-a):
+                    return a+g.sqrt(v*(b-a)*(mid-a))
+                return b-g.sqrt((1-v)*(b-a)*(b-mid))
+            raise ValueError("unsupported distribution or parameters")
+
+        params = [_wide(T(x)) for x in args]
+        if not all(g.is_finite(v) for v in params):
+            raise ValueError("finite parameters required")
+        out = []
+        for _ in range(n):
+            value = _rounded(T, draw())
+            if distribution == "random" and value == 1:
+                value = T(1)-T(T.radix)**(-T.p)
+            out.append(value)
+        return out
+
+
+class Complex:
+    """Pair of target-format components. Operations use MPC guard precision."""
+    __slots__ = ("T", "real", "imag")
+
+    def __init__(self, T, real=0, imag=0):
+        self.T = T
+        self.real, self.imag = T(real), T(imag)
+
+    def __repr__(self):
+        return f"Complex({self.T.__name__}, '{self.real}', '{self.imag}')"
+
+    def _cast(self, v):
+        if isinstance(v, Complex):
+            if v.T != self.T:
+                raise TypeError("convert components explicitly")
+            return v
+        return Complex(self.T, v)
+
+    def _evaluate(self, fn, *others):
+        zs = [self] + [self._cast(o) for o in others]
+        with g.context(precision=_bits(*(v for z in zs for v in (z.real, z.imag)))):
+            w = fn(*(g.mpc(_wide(z.real), _wide(z.imag)) for z in zs))
+            if isinstance(w, g.mpc):
+                return Complex(self.T, _rounded(self.T, w.real), _rounded(self.T, w.imag))
+            return _rounded(self.T, w)
+
+    def __eq__(self, v):
+        z = self._cast(v)
+        return self.real == z.real and self.imag == z.imag
+
+    def __add__(self, v): return self._evaluate(operator.add, v)
+    def __sub__(self, v): return self._evaluate(operator.sub, v)
+    def __mul__(self, v): return self._evaluate(operator.mul, v)
+    def __truediv__(self, v): return self._evaluate(operator.truediv, v)
+    def __pow__(self, v): return self._evaluate(operator.pow, v)
+    def __rsub__(self, v): return self._cast(v)-self
+    def __rtruediv__(self, v): return self._cast(v)/self
+    def __rpow__(self, v): return self._cast(v)**self
+    __radd__ = __add__
+    __rmul__ = __mul__
+
+    def __neg__(self): return Complex(self.T, -self.real, -self.imag)
+    def __abs__(self): return self._evaluate(abs)
+    def conjugate(self): return Complex(self.T, self.real, -self.imag)
+
+
+class _ComplexMath:
+    def __getattr__(self, name):
+        native = getattr(_native_cmath, name)
+        if name not in ("exp sqrt log log10 sin cos tan asin acos atan sinh cosh tanh "
+                        "asinh acosh atanh phase polar rect isfinite isinf isnan isclose").split():
+            return native
+
+        def apply(z, *args, **kwargs):
+            if name == "rect" and isinstance(z, Number):
+                angle, = args
+                theta = z._cast(angle)
+                with g.context(precision=_bits(z, theta)):
+                    w = g.rect(_wide(z), _wide(theta))
+                    return Complex(type(z), _rounded(type(z), w.real), _rounded(type(z), w.imag))
+            if isinstance(z, Number):
+                z = Complex(type(z), z)
+            if not isinstance(z, Complex):
+                return native(z, *args, **kwargs)
+            if name == "polar": return abs(z), z._evaluate(g.phase)
+            if name == "isfinite": return isfinite(z.real) and isfinite(z.imag)
+            if name == "isinf": return isinf(z.real) or isinf(z.imag)
+            if name == "isnan": return isnan(z.real) or isnan(z.imag)
+            if name == "isclose":
+                other = z._cast(args[0])
+                if z == other: return True
+                if not self.isfinite(z) or not self.isfinite(other): return False
+                rt, at = kwargs.get("rel_tol", 1e-9), kwargs.get("abs_tol", 0)
+                if min(rt, at) < 0: raise ValueError("negative tolerance")
+                return abs(z-other) <= max(max(abs(z), abs(other))*rt, at)
+            if name == "log" and args:
+                return z._evaluate(lambda a, b: g.log(a)/g.log(b), *args)
+            return z._evaluate(getattr(g, name), *args)
+        return apply
+
+
+cmath = _ComplexMath()

@@ -22,6 +22,8 @@
 namespace fpa {
 namespace detail {
 inline std::recursive_mutex lock;
+// Restore the caller's MPFR exponent limits and sticky flags on every exit.
+// The mutex serializes range changes made through this header.
 struct range {
   std::lock_guard<std::recursive_mutex> guard{lock};
   mpfr_exp_t lo = mpfr_get_emin(), hi = mpfr_get_emax();
@@ -61,6 +63,11 @@ inline void check(uint32_t status) {
 }
 } // namespace detail
 
+/** Bounded precision arithmetic. W is a format identifier in bits.
+ * P counts radix digits. Min and Max are inclusive normal exponent bounds.
+ * Decimal input is parsed directly. Binary operations apply gradual underflow.
+ * Use str() for round trips and fixed(n) for n fractional places.
+ */
 template <int W, int P, int Min, int Max, int Base> class number {
   static constexpr bool bin = Base == 2;
   static constexpr auto rnd = MPFR_RNDN;
@@ -103,6 +110,38 @@ template <int W, int P, int Min, int Max, int Base> class number {
 public:
   static constexpr int width = W, precision = P, emin = Min, emax = Max,
                        radix = Base;
+  static constexpr int digits10 = bin ? (P - 1) * 30103 / 100000 : P;
+  static constexpr int max_digits10 = bin ? 2 + P * 30103 / 100000 : P;
+  // Retain low-order phase information when converting large decimal angles.
+  int guard_bits() const {
+    if constexpr (bin)
+      return 512;
+    else
+      return 512 + (isfinite() ? 4 * std::max(0, int(mpd_adjexp(x.get()))) : 0);
+  }
+  std::string fixed(int places) const {
+    if (places < 0 || places > 100000)
+      throw std::out_of_range("decimal places");
+    char *s = nullptr;
+    if constexpr (bin) {
+      if (mpfr_asprintf(&s, "%.*Rf", places, x.v) < 0)
+        throw std::bad_alloc();
+    } else {
+      auto c = context();
+      uint32_t status = 0;
+      auto spec = "." + std::to_string(places) + "f";
+      s = mpd_qformat(x.get(), spec.c_str(), &c, &status);
+      detail::check(status);
+      if (!s)
+        throw std::invalid_argument("decimal format");
+    }
+    std::string out(s);
+    if constexpr (bin)
+      mpfr_free_str(s);
+    else
+      mpd_free(s);
+    return out;
+  }
   explicit number(const std::string &s) {
     if constexpr (bin) {
       apply([&](auto r) {
@@ -240,6 +279,7 @@ public:
     }
     return z;
   }
+  // Below the normal range the binary lattice has constant spacing.
   friend number nextafter(const number &a, const number &b) {
     if (a.isnan() || b.isnan())
       return number("nan");
@@ -286,7 +326,8 @@ public:
   }
   template <class F> static number work(const number &a, const number &b, F f) {
     detail::range scope(-2000000, 2000000);
-    detail::real u(512), v(512), z(512);
+    const auto bits = std::max(a.guard_bits(), b.guard_bits());
+    detail::real u(bits), v(bits), z(bits);
     a.wide(u.v);
     b.wide(v.v);
     f(z.v, u.v, v.v);
@@ -307,6 +348,8 @@ public:
     return work(a, b, [](auto z, auto x, auto y) { mpfr_atan2(z, x, y, rnd); });
   }
   friend number remquo(const number &a, const number &b, int *q) {
+    if constexpr (!bin)
+      return decimal_division(a, b, true, q).second;
     work(a, b, [&](auto z, auto x, auto y) {
       long v = 0;
       mpfr_remquo(z, &v, x, y, rnd);
@@ -444,32 +487,45 @@ public:
   friend number beta(const number &a, const number &b) {
     return work(a, b, [](auto z, auto x, auto y) { mpfr_beta(z, x, y, rnd); });
   }
-  friend number legendre(unsigned n, const number &x) {
-    number a = 1, b = x;
-    for (unsigned k = 2; k <= n; ++k) {
-      auto c = ((2 * k - 1) * x * b - (k - 1) * a) / k;
-      a = b;
-      b = c;
+  // Three-term recurrence with a wider accumulator and one final narrowing.
+  static number polynomial(unsigned n, const number &x, char family) {
+    if (n == 0)
+      return 1;
+    if (n > 1000000)
+      throw std::out_of_range("polynomial degree");
+    detail::range scope(-2000000, 2000000);
+    const auto bits = x.guard_bits();
+    detail::real a(bits), b(bits), z(bits), u(bits), v(bits);
+    x.wide(z.v);
+    mpfr_set_ui(a.v, 1, rnd);
+    if (family == 'H')
+      mpfr_mul_ui(b.v, z.v, 2, rnd);
+    else if (family == 'L')
+      mpfr_ui_sub(b.v, 1, z.v, rnd);
+    else
+      mpfr_set(b.v, z.v, rnd);
+    for (unsigned long k = 2; k <= n; ++k) {
+      if (family == 'L')
+        mpfr_ui_sub(u.v, 2 * k - 1, z.v, rnd);
+      else
+        mpfr_mul_ui(u.v, z.v, family == 'H' ? 2 : 2 * k - 1, rnd);
+      mpfr_mul_ui(v.v, a.v, (family == 'H' ? 2 : 1) * (k - 1), rnd);
+      mpfr_fms(u.v, u.v, b.v, v.v, rnd);
+      if (family != 'H')
+        mpfr_div_ui(u.v, u.v, k, rnd);
+      mpfr_swap(a.v, b.v);
+      mpfr_swap(b.v, u.v);
     }
-    return n ? b : a;
+    return narrow(b.v);
+  }
+  friend number legendre(unsigned n, const number &x) {
+    return polynomial(n, x, 'P');
   }
   friend number hermite(unsigned n, const number &x) {
-    number a = 1, b = 2 * x;
-    for (unsigned k = 2; k <= n; ++k) {
-      auto c = 2 * x * b - 2 * (k - 1) * a;
-      a = b;
-      b = c;
-    }
-    return n ? b : a;
+    return polynomial(n, x, 'H');
   }
   friend number laguerre(unsigned n, const number &x) {
-    number a = 1, b = 1 - x;
-    for (unsigned k = 2; k <= n; ++k) {
-      auto c = ((2 * k - 1 - x) * b - (k - 1) * a) / k;
-      a = b;
-      b = c;
-    }
-    return n ? b : a;
+    return polynomial(n, x, 'L');
   }
   friend number cyl_bessel_j(int n, const number &a) {
     return a.unary(
@@ -509,11 +565,46 @@ public:
   friend number pow(const number &a, const number &b) {
     return a.calc(b, mpfr_pow, mpd_qpow);
   }
+  // Extended decimal quotient prevents Division_impossible for large ratios.
+  static std::pair<number, number>
+  decimal_division(const number &a, const number &b, bool nearest,
+                   int *low = nullptr)
+    requires(!bin)
+  {
+    auto c = context();
+    c.prec = Max - Min + 2 * P + 8;
+    c.emax = 100000;
+    c.emin = -100000;
+    c.clamp = 0;
+    uint32_t status = 0;
+    number q, r, tmp, eight(8);
+    mpd_qdivmod(q.x.get(), r.x.get(), a.x.get(), b.x.get(), &c, &status);
+    if (nearest && a.isfinite() && b.isfinite() && b != 0) {
+      mpd_qrem_near(r.x.get(), a.x.get(), b.x.get(), &c, &status);
+      mpd_qsub(tmp.x.get(), a.x.get(), r.x.get(), &c, &status);
+      mpd_qdivint(q.x.get(), tmp.x.get(), b.x.get(), &c, &status);
+    } else if (!nearest && r != 0 && (a < 0) != (b < 0)) {
+      number one(1);
+      mpd_qsub(q.x.get(), q.x.get(), one.x.get(), &c, &status);
+    }
+    if (low) {
+      mpd_qrem(tmp.x.get(), q.x.get(), eight.x.get(), &c, &status);
+      *low = tmp.isfinite() ? int(tmp.integer()) : 0;
+    }
+    detail::check(status);
+    return {number(q.str()), number(r.str())};
+  }
   friend number remainder(const number &a, const number &b) {
-    return a.calc(b, mpfr_remainder, mpd_qrem_near);
+    if constexpr (bin)
+      return a.calc(b, mpfr_remainder, mpd_qrem_near);
+    else
+      return decimal_division(a, b, true).second;
   }
   friend number fmod(const number &a, const number &b) {
-    return a.calc(b, mpfr_fmod, mpd_qrem);
+    if constexpr (bin)
+      return a.calc(b, mpfr_fmod, mpd_qrem);
+    else
+      return decimal_division(a, b, false).second;
   }
   friend number operator%(const number &a, const number &b) {
     number r = fmod(a, b);
@@ -521,8 +612,7 @@ public:
   }
   friend number floor_div(const number &a, const number &b) {
     if constexpr (!bin) {
-      auto q = a.calc(b, mpfr_div, mpd_qdivint);
-      return fmod(a, b) != 0 && ((a < 0) != (b < 0)) ? q - 1 : q;
+      return decimal_division(a, b, false).first;
     } else {
       detail::range scope(-1000000, 1000000);
       detail::real q(2 * P + 2);
@@ -583,10 +673,10 @@ public:
       return z;
     } else {
       detail::range scope(-1000000, 1000000);
-      detail::real a(256);
+      detail::real a(guard_bits());
       mpfr_set_str(a.v, str().c_str(), 10, rnd);
       f(a.v, a.v, rnd);
-      return number(detail::print(a.v, 79));
+      return number(detail::print(a.v, 120));
     }
   }
   friend number sqrt(const number &a) {

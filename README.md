@@ -1,6 +1,6 @@
 # Floating-Point-Arithmetic
 
-Version 2.0.0 • MIT
+Version 2.1.0 • MIT
 
 See [the routine reference](ROUTINES.md) for signatures, domain restrictions, accuracy and timing commands.
 
@@ -19,7 +19,12 @@ arithmetic and interchange word. Object storage includes additional memory.
 | decimal64 | 10 | 16 | −383 to 384 | 10^-398 |
 | decimal128 | 10 | 34 | −6143 to 6144 | 10^-6176 |
 
-## New in 2.0
+## New in 2.1
+
+[Worker and database benchmarks](PROBES.md) distinguish local measurements
+from SQL Server and Oracle execution. The server scripts await live validation.
+
+## Changes in 2.0
 
 See [SQL installation and examples](DATABASES.md) for SQLite, PostgreSQL,
 MySQL, SQL Server and Oracle. See [word operations](ROUTINES.md#interchange-words)

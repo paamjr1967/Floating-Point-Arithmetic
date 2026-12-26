@@ -1,0 +1,8 @@
+-- Run probe_oracle_setup.sql once before this query.
+SELECT FMT,JOB_ID,VALUE_TEXT,WORD_HEX,BATCH_NS,RSS_BEFORE,RSS_AFTER,PEAK_B,WORKER_PID
+FROM TABLE(pyqTableEval(
+    'FPA_PROBE_FORMATS',
+    '{"oml_input_type":"pandas.DataFrame"}',
+    '{"FMT":"VARCHAR2(10)","JOB_ID":"VARCHAR2(80)","VALUE_TEXT":"VARCHAR2(4000)","WORD_HEX":"VARCHAR2(66)","BATCH_NS":"VARCHAR2(32)","RSS_BEFORE":"VARCHAR2(32)","RSS_AFTER":"VARCHAR2(32)","PEAK_B":"VARCHAR2(32)","WORKER_PID":"VARCHAR2(32)"}',
+    'fpa_probe_v21'
+))
